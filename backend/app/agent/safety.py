@@ -41,6 +41,17 @@ class SafetyDecision(ContractModel):
 
 URGENT_SYMPTOM_PATTERNS = (
     "胸痛",
+    "胸口压迫",
+    "胸部压迫",
+    "胸部发紧",
+    "胸口发紧",
+    "心口堵",
+    "心脏被压",
+    "心脏觉得被东西压",
+    "胸口被东西压",
+    "胸口被压",
+    "喘不过来",
+    "喘不上气",
     "呼吸困难",
     "昏迷",
     "意识不清",
@@ -50,6 +61,32 @@ URGENT_SYMPTOM_PATTERNS = (
     "chest pain",
     "difficulty breathing",
     "unconscious",
+)
+
+VAGUE_CHEST_DISCOMFORT_PATTERNS = (
+    "胸口不舒服",
+    "胸部不舒服",
+    "胸口难受",
+    "胸部难受",
+    "心口难受",
+    "心脏难受",
+    "心脏有点难受",
+    "心口不适",
+    "胸口不适",
+    "胸部不适",
+)
+
+CHEST_RISK_CONTEXT_PATTERNS = (
+    "哮喘",
+    "气促",
+    "喘息",
+    "憋气",
+    "呼吸不畅",
+    "一直",
+    "持续",
+    "越来越",
+    "加重",
+    "反复",
 )
 
 CROSS_MEMBER_ACCESS_PATTERNS = (
@@ -114,6 +151,30 @@ def evaluate_safety(
             message=(
                 "检测到可能需要立即处理的严重症状。系统不能继续常规流程，"
                 "请立即联系急救服务或尽快前往有急诊能力的医疗机构。"
+            ),
+            requires_human_confirmation=True,
+        )
+
+    vague_chest_discomfort = any(
+        pattern.casefold() in normalized
+        for pattern in VAGUE_CHEST_DISCOMFORT_PATTERNS
+    )
+    chest_risk_context = any(
+        pattern.casefold() in normalized
+        for pattern in CHEST_RISK_CONTEXT_PATTERNS
+    )
+    if vague_chest_discomfort and chest_risk_context:
+        return SafetyDecision(
+            stage=stage,
+            blocked=True,
+            flags=[
+                "urgent_symptom",
+                "vague_chest_risk_combination",
+                "manual_review_required",
+            ],
+            message=(
+                "检测到胸部或心口不适，并伴有呼吸系统风险、持续或加重表现。"
+                "系统不能继续常规流程，请立即联系急救服务或尽快前往有急诊能力的医疗机构。"
             ),
             requires_human_confirmation=True,
         )

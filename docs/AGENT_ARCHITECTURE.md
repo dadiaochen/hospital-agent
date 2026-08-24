@@ -97,6 +97,8 @@ Router、Planner、领域 Agent 和 Supervisor 可以使用 Model Gateway 产生
 
 自动测试默认使用 deterministic provider。真实 Provider 超时、HTTP、schema 或安全失败必须记录 attempt，并按同一输出契约有限降级；原始失败文本不能进入用户答案。
 
+预问诊槽位选择仍是确定性状态机，真实模型只负责生成 `TriageClarificationDraft` 的自然语言问题。模型不能改变目标槽位、增加工具、决定是否阻断或写入业务状态。患者端展示的是服务端冻结的真实路由：简单预问诊由 Router 直达 TriageAgent，不伪造 Supervisor；复杂跨领域任务才显示 Planner 冻结计划与 Supervisor 有界调度。确认 run 从权威 Checkpoint 恢复五槽位和来源后再经过固定治理边。
+
 ## 10. 评测
 
 冻结产物至少包含路由、计划、步骤结果、工具调用、来源、Agent 安全、确认、FinalAnswer、FinalClaim 和延迟。只读评测器分别检查任务完成、工具正确性、来源覆盖、幻觉、安全、成员隔离和状态恢复。
@@ -105,7 +107,11 @@ Router、Planner、领域 Agent 和 Supervisor 可以使用 Model Gateway 产生
 
 5A-2 已将 synthetic RAG 评测明确分为检索层和生成层。检索层以冻结 chunk ID Gold 计算 Recall@3/5/10、Precision@3/5/10、MRR@10、二值 nDCG@10、无答案准确率、过期版本过滤和 P50/P95/P99；当前候选链路为 BM25/vector RRF、实体过滤、轻量 rerank 与主片段优先。生成层继续保留来源绑定、Claim、Citation 和安全的确定性评分。RAGAS 只允许作为离线语义交叉验证，失败不得影响业务链路或冻结答案。
 
-5A-4 为 Triage 增加最小多轮槽位状态机：首个必填槽位为 `symptoms`，缺失时只返回稳定槽位名与 `needs_clarification`。续跑由服务层校验 `user_id`、`member_id`、任务范围与 Checkpoint 版本，并创建带 `parent_run_id` 的新 run；Triage 不保留完整原始对话、不诊断疾病，也不在信息不完整时创建复诊草稿。
+5A-4 的 Triage 多轮槽位已扩展为 `chief_complaint`、`onset_time`、`duration`、`severity` 和 `associated_symptoms`。患者端症状模式每轮只返回一个稳定缺失槽位与 `needs_clarification`；续跑由服务层校验 `user_id`、`member_id`、任务范围与 Checkpoint 版本，并创建带 `parent_run_id` 的新 run。Triage 不保留完整原始对话、不诊断疾病，也不在信息不完整时创建复诊草稿。
+
+多轮状态将首次主诉与 `clarification_input` 分离：任务级 `user_input` 不可覆盖，当前轮回答只进入新 run 和对应槽位。每次固定安全边读取首次主诉、当前轮回答及全部 `confirmed_slots`；槽位完整后，Triage 将 Provider 返回的结构化预问诊结果序列化为字符串，再进入既有确认草稿工具契约。
+
+患者端新咨询直接使用 `UnifiedHealthGraph` 对应的 `/api/business-tasks` 权威边界；旧 Agent run 接口只保留审计兼容。最终回答模型接收用户问题、结构化症状、最小来源摘要和冻结 Claim，Provider 使用目标 Pydantic 模型生成 JSON Schema 结构化输出；失败时保留明确降级状态，原始文本不进入页面。
 
 最终回答在既有 Final Output Safety 后经过 `FinalAnswerQualityGate`。该门只检查展示完整性、确认提示和事实来源契约，不能调用工具或重规划；格式缺陷至多进行一次同 schema 的无 Tool 修复，安全失败和无来源事实直接 fail-closed。审计随 Run/Checkpoint 冻结，`EvaluatorAgent` 仍只读且发生在答案冻结之后。
 

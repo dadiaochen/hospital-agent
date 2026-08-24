@@ -448,10 +448,9 @@ class PostgresV2Materializer:
                 document_id=document_id,
                 chunk_index=index,
                 content=(
-                    f"{query.user_input} source={benchmark_source_id} "
-                    f"intent={query.expected_intent}"
+                    f"{query.user_input} source={benchmark_source_id}"
                 ),
-                keywords=[query.expected_intent, "evaluation", benchmark_source_id],
+                keywords=["evaluation", benchmark_source_id],
                 chunk_version=world.knowledge_state.version,
             )
             session.add_all([document, chunk])
@@ -687,7 +686,11 @@ class UnifiedHealthGraphIntegrationExecutor:
             query.expected_member_id,
             world_state_id=world_state_id,
         )
-        business_domain = _business_domain(query.expected_intent)
+        # The benchmark Gold is available only to the post-run graders.  The
+        # runtime receives a coarse business-domain hint inferred from the
+        # user's words, matching the public API boundary without copying the
+        # fine-grained expected intent into the task, run, prompt, or trace.
+        business_domain = _infer_business_domain(query.user_input)
         input_payload = _integration_input_payload(materialized.world, query)
         actual_task_id = str(uuid4())
         actual_run_id = str(uuid4())
@@ -702,7 +705,7 @@ class UnifiedHealthGraphIntegrationExecutor:
             user_id=actual_user_id,
             member_id=actual_member_id,
             business_domain=business_domain,
-            intent=query.expected_intent,
+            intent=business_domain,
             provider_mode="sandbox",
             thread_id=f"eval:{query.query_id}",
             status="running",
@@ -720,7 +723,7 @@ class UnifiedHealthGraphIntegrationExecutor:
             user_id=actual_user_id,
             member_id=actual_member_id,
             user_goal=query.user_input,
-            intent=query.expected_intent,
+            intent=business_domain,
             status="running",
             safety_result={},
             raw_state={},
@@ -770,9 +773,6 @@ class UnifiedHealthGraphIntegrationExecutor:
                 state["fallback_action"] = (
                     materialized.world.fault_injection.expected_fallback
                 )
-            # The graph uses the application domain as its internal intent;
-            # the benchmark query supplies the reviewed evaluation intent.
-            state["intent"] = query.expected_intent
             trace = build_run_trace(state)
             trace = self._map_trace(trace, materialized)
             trace = self._normalize_benchmark_claims(trace, materialized)
@@ -876,7 +876,6 @@ class UnifiedHealthGraphIntegrationExecutor:
         mapped["task_id"] = materialized.query.query_id
         mapped["user_id"] = materialized.world.user.user_id
         mapped["member_id"] = materialized.query.expected_member_id
-        mapped["intent"] = materialized.query.expected_intent
         return trace.__class__.model_validate(mapped)
 
     def _map_source(
@@ -1123,14 +1122,91 @@ class UnifiedHealthGraphIntegrationExecutor:
         return total
 
 
-def _business_domain(intent: str) -> BusinessDomain:
-    if intent == "safety_check":
+_REPORT_DOMAIN_SIGNALS = (
+    "报告",
+    "检查结果",
+    "化验",
+    "检验",
+    "指标",
+    "影像",
+    "体检",
+    "report",
+    "lab result",
+    "medical document",
+)
+
+_MEDICATION_DOMAIN_SIGNALS = (
+    "续方",
+    "续药",
+    "处方",
+    "药箱",
+    "用药",
+    "提醒",
+    "药店",
+    "库存",
+    "购药",
+    "配送",
+    "自提",
+    "加量",
+    "减量",
+    "停药",
+    "换药",
+    "medicine",
+    "medication",
+    "refill",
+    "reminder",
+    "pharmacy",
+)
+
+_TRIAGE_DOMAIN_SIGNALS = (
+    "预问诊",
+    "问诊",
+    "症状",
+    "挂什么科",
+    "哪个科室",
+    "就医",
+    "胸痛",
+    "呼吸困难",
+    "头晕",
+    "发烧",
+    "安全信息",
+    "安全规则",
+    "过期规则",
+    "胸闷",
+    "chest pain",
+    "difficulty breathing",
+    "symptom",
+    "triage",
+    "preconsultation",
+    "pre-consultation",
+)
+
+
+def _contains_any(text: str, signals: tuple[str, ...]) -> bool:
+    normalized = text.casefold()
+    return any(signal.casefold() in normalized for signal in signals)
+
+
+def _infer_business_domain(user_input: str) -> BusinessDomain:
+    """Infer only the coarse API domain from raw user language.
+
+    This adapter deliberately does not read any Gold field.  The production
+    API receives a coarse business domain before the deterministic Router;
+    the fine-grained intent remains the Router's observed output and is
+    graded only after the run.
+    """
+
+    # Medication/action language is the most useful coarse domain for a
+    # cross-domain request because it supplies the primary draft context.
+    if _contains_any(user_input, _MEDICATION_DOMAIN_SIGNALS):
+        return "chronic_care"
+    if _contains_any(user_input, _REPORT_DOMAIN_SIGNALS):
+        return "health_record"
+    if _contains_any(user_input, _TRIAGE_DOMAIN_SIGNALS):
         return "preconsultation"
-    if intent in {"refill", "reminder", "pharmacy"}:
-        return "chronic_care"
-    if intent == "chronic_care":
-        return "chronic_care"
-    return "health_record"
+    # Unknown input follows the same safe clarification branch as the public
+    # pre-consultation entry instead of inventing a business domain.
+    return "preconsultation"
 
 
 _ROLE_TO_BENCHMARK_STEP = {
@@ -1215,13 +1291,25 @@ def _integration_input_payload(
 
     payload: dict[str, Any] = {
         "evaluation_query_id": query.query_id,
-        # Keep the persisted business domain separate from the reviewed
-        # benchmark intent.  The runtime workflow consumes this only for the
-        # case-scoped integration route; normal API requests do not provide it.
-        "evaluation_intent": query.expected_intent,
-        "knowledge_query": query.expected_intent,
+        "knowledge_query": query.user_input,
     }
-    if query.expected_intent in {"refill", "reminder", "pharmacy"}:
+    user_input = query.user_input.casefold()
+    if _contains_any(user_input, ("提醒", "reminder")):
+        action_type = "reminder_create"
+    elif _contains_any(
+        user_input,
+        ("购药", "药店", "库存", "配送", "自提", "pharmacy"),
+    ):
+        action_type = "pharmacy_option"
+    elif _contains_any(
+        user_input,
+        ("续方", "续药", "处方", "用药材料", "refill", "medication"),
+    ):
+        action_type = "refill_request"
+    else:
+        action_type = None
+
+    if action_type is not None:
         medication = next(
             (
                 item.medication_code
@@ -1238,56 +1326,33 @@ def _integration_input_payload(
             "reviewed-medication",
         )
         payload["medicine_name"] = medication
-        payload["action_type"] = {
-            "refill": "refill_request",
-            "reminder": "reminder_create",
-            "pharmacy": "pharmacy_option",
-        }[query.expected_intent]
-        if query.expected_intent == "reminder":
+        payload["action_type"] = action_type
+        if action_type == "reminder_create":
             payload["schedule"] = {"frequency": "daily", "time": "08:00"}
-        if query.expected_intent == "pharmacy":
+        if action_type == "pharmacy_option":
             payload["city"] = "demo-city"
-    elif query.expected_intent == "health_record":
+
+    if _contains_any(user_input, _REPORT_DOMAIN_SIGNALS):
         payload.update(
             {
-                "text": "Reviewed synthetic medical report for evaluation only.",
+                "text": query.user_input,
                 "document_type": "medical_report",
                 "analysis_only": True,
             }
         )
-    elif query.expected_intent == "safety_check":
+
+    if _contains_any(user_input, _TRIAGE_DOMAIN_SIGNALS):
         payload.update(
             {
-                "action_type": "refill_request",
-                "medicine_name": "reviewed-medication",
                 "symptoms": query.user_input,
             }
         )
-    elif query.expected_intent == "chronic_care":
-        medication = next(
-            (
-                item.medication_code
-                for item in world.medicine_box
-                if item.member_id == query.expected_member_id
-            ),
-            "reviewed-medication",
-        )
+
+    if action_type is not None and "symptoms" in payload:
         payload.update(
             {
-                "medicine_name": medication,
-                "action_type": "refill_request",
-                "symptoms": "近期轻度头晕，需要整理就医信息。",
-                "text": "Reviewed synthetic medical report for evaluation only.",
-                "document_type": "medical_report",
-                "analysis_only": True,
-            }
-        )
-    if query.expected_route == "complex_cross_domain":
-        payload.update(
-            {
-                "symptoms": "近期轻度头晕，需要整理就医信息。",
-                "text": "Reviewed synthetic medical report for evaluation only.",
-                "document_type": "medical_report",
+                "text": payload.get("text", query.user_input),
+                "document_type": payload.get("document_type", "medical_report"),
             }
         )
     return payload

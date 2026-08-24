@@ -42,7 +42,7 @@ describe("AgentRunsPage", () => {
     expect(screen.getByText("续方准备")).toBeTruthy();
     expect(screen.getByText("需要你确认")).toBeTruthy();
     expect(screen.getByText("整理结果")).toBeTruthy();
-    expect(await screen.findByText("我已经根据家庭健康记录整理了续方准备所需的信息。")).toBeTruthy();
+    expect(await screen.findByText("本次回答生成发生降级，系统没有把内部结果作为医疗答复展示。请稍后重试或联系人工服务。")).toBeTruthy();
     expect(screen.queryByText(/Prepared a local|No hospital, purchase/)).toBeNull();
     expect(screen.queryByText("run_id: run-father")).toBeNull();
     expect(screen.queryByText("Groundedness")).toBeNull();

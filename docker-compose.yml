@@ -52,6 +52,7 @@ services:
       MODEL_API_BASE: ${MODEL_API_BASE:-}
       MODEL_API_KEY: ${MODEL_API_KEY:-}
       MODEL_NAME: ${MODEL_NAME:-deterministic-local}
+      MODEL_THINKING_MODE: ${MODEL_THINKING_MODE:-disabled}
       MODEL_TIMEOUT_MS: ${MODEL_TIMEOUT_MS:-10000}
     ports:
       - "8000:8000"

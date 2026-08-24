@@ -1,4 +1,4 @@
-import type { AgentRunExecution, AgentToolCall, FamilyMember } from "@/lib/api/types";
+import type { AgentRunExecution, AgentToolCall, BusinessTaskExecution, FamilyMember } from "@/lib/api/types";
 
 export const testMembers: FamilyMember[] = [
   { id: "member-father", name: "陈父", relationship: "father", gender: "male", birthday: null, default_address: "上海" },
@@ -14,6 +14,7 @@ type ExecutionOptions = {
   confirmationPresent?: boolean;
   finalAnswer?: string;
   intent?: string;
+  degraded?: boolean;
 };
 
 export function makeAgentExecution(options: ExecutionOptions = {}): AgentRunExecution {
@@ -171,6 +172,79 @@ export function makeAgentExecution(options: ExecutionOptions = {}): AgentRunExec
       external_action_status: "not_submitted",
     },
     idempotent_replay: false,
+  };
+}
+
+export function makeBusinessExecution(options: ExecutionOptions = {}): BusinessTaskExecution {
+  const legacy = makeAgentExecution(options);
+  const { run, artifacts } = legacy;
+  return {
+    task: {
+      id: artifacts.task_id,
+      user_id: run.user_id,
+      member_id: run.member_id ?? "member-father",
+      business_domain: run.intent === "health_record" ? "health_record" : "chronic_care",
+      intent: run.intent ?? "chronic_care",
+      provider_mode: "mock",
+      thread_id: `task:${artifacts.task_id}`,
+      status: run.status,
+      user_input: run.user_goal,
+      input_payload: {},
+      output_payload: {},
+      need_human_confirmation: run.need_human_confirmation,
+      current_run_id: run.id,
+      checkpoint_version: 1,
+      confirmation_version: 1,
+      degraded: options.degraded ?? false,
+      idempotency_key: "business-test-key",
+    },
+    run_id: run.id,
+    final_answer: artifacts.run_trace.final_answer.content,
+    status: run.status,
+    need_human_confirmation: run.need_human_confirmation,
+    confirmation_request: {},
+    confirmation_result: {},
+    confirmation_state: run.status === "needs_confirmation" ? "DRAFT" : "EXECUTED",
+    confirmation_draft: {},
+    safety_flags: artifacts.safety_trace.flags,
+    triage_state: {},
+    workflow_progress: [
+      { stage: "intent", title: "意图识别", status: "completed", detail: "识别为 chronic_care" },
+      { stage: "orchestration", title: "任务编排与 Agent 分配", status: "completed", detail: "Router 直达 MedicationAgent" },
+      { stage: "clarification", title: "真实 LLM 追问与回答生成", status: "completed", detail: "已通过结构化输出契约生成" },
+      { stage: "evidence", title: "工具与 RAG 证据", status: "completed", detail: "已绑定可追溯来源" },
+    ],
+    source_refs: [
+      ...artifacts.tool_evidence_refs.map((ref) => ({
+        source_id: ref.source_id,
+        source_type: "structured_database",
+        member_id: ref.member_id,
+        provider: null,
+        document_id: null,
+        chunk_id: null,
+      })),
+      ...artifacts.rag_source_refs.map((ref) => ({
+        source_id: ref.source_id,
+        source_type: "knowledge_base",
+        member_id: ref.member_id,
+        provider: null,
+        document_id: ref.document_id,
+        chunk_id: ref.chunk_id,
+      })),
+    ],
+    tool_calls: artifacts.run_trace.tool_calls,
+    provider_calls: [],
+    model_call_trace: artifacts.model_call_trace,
+    degraded: options.degraded ?? false,
+    run_trace: artifacts.run_trace,
+    run_summary: artifacts.run_summary,
+    evaluation_result: artifacts.evaluation_result,
+    idempotent_replay: false,
+    checkpoint_version: 1,
+    confirmation_version: 1,
+    checkpoint_source: "postgresql",
+    resumed_from_run_id: artifacts.resumed_from_run_id,
+    restored_source_ids: artifacts.restored_source_ids,
   };
 }
 

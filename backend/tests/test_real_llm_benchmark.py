@@ -168,6 +168,29 @@ def test_real_llm_metrics_expose_automatic_gold_and_successful_cost() -> None:
     assert "human_reviewed_answer_quality" not in by_name
 
 
+def test_real_llm_case_result_keeps_intent_observation_for_leakage_audit() -> None:
+    cases = [
+        RealLLMCaseResult(
+            query_id="q-1",
+            world_state_id="w-1",
+            run_id="r-1",
+            expected_intent="reminder",
+            observed_intent="chronic_care",
+            expected_route="single_domain",
+            observed_route="single_domain",
+            task_success=False,
+            workflow_latency_ms=1,
+            model_latency_ms=0,
+        )
+    ]
+
+    runner = RealLLMBenchmarkRunner(project_root=ROOT)
+
+    assert runner._confusion_matrix(
+        cases, "expected_intent", "observed_intent"
+    ) == {"reminder": {"chronic_care": 1}}
+
+
 def test_b3_review_queue_keeps_local_draft_evidence_visible() -> None:
     item = RealLLMReviewItem(
         query_id="q-1",

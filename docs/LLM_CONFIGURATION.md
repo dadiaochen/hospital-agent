@@ -239,4 +239,11 @@ docker compose exec -T backend python -m scripts.check_model_provider
 - 真实模型效果、成本、延迟和 RAGAS 指标统一以 [RAG 合成评测统一报告](RAG_SYNTHETIC_EVALUATION_DATASET.md) 中的冻结实测结果为准。
 ## Agent 评测规模
 
-真实 LLM Agent 评测默认读取统一数据集的 fast-400 活动视图（100 个 WorldState、400 条 Query，development/validation/holdout 为 240/80/80）。本次先用 3 条 Query 做链路冒烟，再按 40 条可恢复批次完成各 split；完整 1,200 条来源已留档，不作为默认付费评测输入。后续复测默认用 `--concurrency 4` 并行独立 Query；每条仍使用独立 PostgreSQL 事务，报告按冻结顺序写入。当前 400 条自动全量已完成，并按冻结业务 Gold 自动评分：意图、路由、工具、参数和最终回答正确率均为 100%，端到端任务成功率 99.25%，真实 Provider/完整 usage 覆盖率 69.25%，fallback 0.75%，端到端 P50/P95/P99 为 4,294/6,645/7,850 ms；不设人工复核门。
+真实 LLM Agent 评测默认读取统一数据集的 fast-400 活动视图（100 个 WorldState、400 条 Query，development/validation/holdout 为 240/80/80）。此前 3 条冒烟和 400 条全量结果因 `expected_intent` 标签注入作废；2026-08-14 已移除运行时读取并补充实际意图记录。完整 1,200 条来源已留档，不作为默认付费评测输入。防泄漏重跑仍使用独立 PostgreSQL 事务和受控并发；当前因 Docker PostgreSQL 未启动尚未形成新报告，不设人工复核门。
+
+## 11. 患者端动态追问与空正文保护
+
+- Docker 默认 `MODEL_THINKING_MODE=disabled`。若兼容服务仍返回“隐藏思考非空但最终正文为空”，Gateway 只对同一有界请求关闭思考重试一次；原始思考不会进入用户答案。
+- 预问诊追问使用 `TriageClarificationDraft`，只向目标模型发送缺失槽位名、已收集槽位名和轮次，不发送槽位具体症状值；症状值留在服务端 Checkpoint。最终回答仍按既有业务授权读取结构化症状与来源。
+- 最终 `WorkflowFinalAnswerDraft` 在最多 9 条来源绑定的患者端流程中使用 2048-token 输出预算，仍必须通过 JSON、Pydantic、来源作用域和最终输出安全检查。
+- 2026-08-25 合成 9 来源真实模型测试 `success=true`、`fallback=false`；真实浏览器四轮预问诊最终任务 `completed`、`degraded=false`、`fallback=false`。

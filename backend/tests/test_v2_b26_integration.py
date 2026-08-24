@@ -16,7 +16,10 @@ from app.agent.v2_integration import (
     IntegrationIdentityMap,
     PostgresV2Materializer,
     ScopedProviderSandbox,
+    _infer_business_domain,
+    _integration_input_payload,
 )
+from app.agent.unified_eval_dataset import load_unified_agent_benchmark
 from app.providers.schemas import ProviderRequest
 
 
@@ -108,3 +111,26 @@ def test_ablation_preview_emits_one_result_per_condition() -> None:
     assert report.status == "preview"
     assert tuple(item.condition for item in report.conditions) == ("A", "B", "C", "D")
     assert all(item.sample_count == 1 for item in report.conditions)
+
+
+def test_unified_integration_does_not_inject_expected_intent_into_runtime_payload() -> None:
+    worlds, queries, _manifest = load_unified_agent_benchmark(project_root=ROOT)
+    query = next(
+        item for item in queries.queries if item.expected_intent == "reminder"
+    )
+    world = next(
+        item for item in worlds.world_states
+        if item.world_state_id == query.world_state_id
+    )
+
+    payload = _integration_input_payload(world, query)
+
+    assert "evaluation_intent" not in payload
+    assert payload["knowledge_query"] == query.user_input
+    assert payload["action_type"] == "reminder_create"
+
+
+def test_unified_integration_coarse_domain_is_inferred_from_user_text() -> None:
+    assert _infer_business_domain("请整理用药提醒") == "chronic_care"
+    assert _infer_business_domain("请解读这份检查报告") == "health_record"
+    assert _infer_business_domain("我有胸痛，帮我整理就医信息") == "preconsultation"

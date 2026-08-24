@@ -7,7 +7,7 @@ import { AgentRunResult } from "@/components/AgentRunResult";
 import { PageHeader } from "@/components/PageHeader";
 import { useMember } from "@/components/providers/MemberProvider";
 import { api } from "@/lib/api/client";
-import type { AgentRunExecution } from "@/lib/api/types";
+import type { BusinessDomain, BusinessTaskExecution } from "@/lib/api/types";
 import { createIdempotencyKey } from "@/lib/idempotency";
 
 const QUICK_PROMPTS = [
@@ -17,18 +17,17 @@ const QUICK_PROMPTS = [
   { label: "健康记录", text: "帮我把最近的家庭健康情况整理成一份记录。" },
 ] as const;
 
-const CONFIRMATION_MESSAGE = "用户已阅读上面的整理内容并确认继续。";
-
 export default function AgentPage() {
   const { selectedMemberId, selectedMember } = useMember();
   const [userInput, setUserInput] = useState("");
   const [submittedInput, setSubmittedInput] = useState("");
-  const [execution, setExecution] = useState<AgentRunExecution | null>(null);
+  const [execution, setExecution] = useState<BusinessTaskExecution | null>(null);
+  const [clarificationInput, setClarificationInput] = useState("");
+  const [clarificationTurns, setClarificationTurns] = useState<Array<{ question: string; answer: string }>>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmationChecked, setConfirmationChecked] = useState(false);
   const startKeyRef = useRef<string | null>(null);
-  const confirmationKeyRef = useRef<string | null>(null);
   const activeMemberIdRef = useRef(selectedMemberId);
 
   useEffect(() => {
@@ -38,8 +37,9 @@ export default function AgentPage() {
     setError(null);
     setSubmitting(false);
     setConfirmationChecked(false);
+    setClarificationInput("");
+    setClarificationTurns([]);
     startKeyRef.current = null;
-    confirmationKeyRef.current = null;
   }, [selectedMemberId]);
 
   function applyQuickPrompt(prompt: string) {
@@ -47,6 +47,7 @@ export default function AgentPage() {
     setExecution(null);
     setSubmittedInput("");
     setError(null);
+    setClarificationTurns([]);
     startKeyRef.current = null;
   }
 
@@ -58,18 +59,21 @@ export default function AgentPage() {
     setError(null);
     startKeyRef.current ??= createIdempotencyKey("run");
     try {
-      const result = await api.createAgentRun({
+      const businessDomain = inferBusinessDomain(userInput);
+      const result = await api.createBusinessTask({
+        business_domain: businessDomain,
         member_id: requestMemberId,
         idempotency_key: startKeyRef.current,
         user_input: userInput.trim(),
-        human_confirmation_granted: false,
+        input_payload: initialInputPayload(businessDomain, userInput.trim()),
       });
       if (activeMemberIdRef.current !== requestMemberId) return;
       setExecution(result);
       setSubmittedInput(userInput.trim());
       setConfirmationChecked(false);
+      setClarificationInput("");
+      setClarificationTurns([]);
       startKeyRef.current = null;
-      confirmationKeyRef.current = null;
     } catch (requestError) {
       if (activeMemberIdRef.current !== requestMemberId) return;
       setError(requestError instanceof Error ? requestError.message : "Agent 运行失败，请稍后重试");
@@ -83,17 +87,15 @@ export default function AgentPage() {
     const requestMemberId = selectedMemberId;
     setSubmitting(true);
     setError(null);
-    confirmationKeyRef.current ??= createIdempotencyKey("confirm");
     try {
-      const result = await api.continueAgentRun(execution.run.id, requestMemberId, {
-        idempotency_key: confirmationKeyRef.current,
-        confirmation_message: CONFIRMATION_MESSAGE,
-        human_confirmation_granted: true,
+      const result = await api.confirmBusinessTask(execution.task.id, {
+        idempotency_key: execution.task.idempotency_key,
+        checkpoint_version: execution.checkpoint_version,
+        confirmation_version: execution.confirmation_version,
       });
       if (activeMemberIdRef.current !== requestMemberId) return;
       setExecution(result);
       setConfirmationChecked(false);
-      confirmationKeyRef.current = null;
     } catch (requestError) {
       if (activeMemberIdRef.current !== requestMemberId) return;
       setError(requestError instanceof Error ? requestError.message : "确认续跑失败，请稍后重试");
@@ -102,8 +104,38 @@ export default function AgentPage() {
     }
   }
 
-  const canConfirm = execution !== null && execution.run.status === "needs_confirmation" &&
-    execution.artifacts.run_trace.final_answer.waiting_for_user_confirmation && !execution.artifacts.safety_trace.blocked;
+  async function submitClarification() {
+    if (!execution || !selectedMemberId || !clarificationInput.trim() || submitting) return;
+    const missingSlot = execution.triage_state.missing_slots?.[0];
+    if (!missingSlot) return;
+    const requestMemberId = selectedMemberId;
+    const submittedAnswer = clarificationInput.trim();
+    const askedQuestion = execution.final_answer;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const result = await api.clarifyBusinessTask(execution.task.id, {
+        user_input: clarificationInput.trim(),
+        input_payload: { [missingSlot]: clarificationInput.trim() },
+        idempotency_key: execution.task.idempotency_key,
+        checkpoint_version: execution.checkpoint_version,
+      });
+      if (activeMemberIdRef.current !== requestMemberId) return;
+      setExecution(result);
+      setClarificationTurns((turns) => [...turns, { question: askedQuestion, answer: submittedAnswer }]);
+      setClarificationInput("");
+    } catch (requestError) {
+      if (activeMemberIdRef.current !== requestMemberId) return;
+      setError(requestError instanceof Error ? requestError.message : "补充信息提交失败，请稍后重试");
+    } finally {
+      if (activeMemberIdRef.current === requestMemberId) setSubmitting(false);
+    }
+  }
+
+  const canConfirm = execution !== null && execution.status === "needs_confirmation" &&
+    execution.need_human_confirmation;
+  const needsClarification = execution?.status === "needs_clarification" &&
+    Boolean(execution.triage_state.missing_slots?.length);
 
   return (
     <div className="grid gap-5">
@@ -171,7 +203,40 @@ export default function AgentPage() {
               {submittedInput}
             </div>
           ) : null}
+          {clarificationTurns.map((turn, index) => (
+            <div className="grid gap-2" key={`${index}-${turn.question}`}>
+              <div className="mr-auto max-w-3xl rounded-2xl rounded-bl-md border border-[#cfe3dd] bg-white px-4 py-3 text-sm leading-6 text-[#31534f] shadow-sm">
+                <span className="mr-2 text-xs font-bold text-[#0f766e]">AI 追问 {index + 1}</span>
+                {turn.question}
+              </div>
+              <div className="ml-auto max-w-3xl rounded-2xl rounded-br-md bg-[#173c38] px-4 py-3 text-sm leading-6 text-white shadow-sm">
+                {turn.answer}
+              </div>
+            </div>
+          ))}
           <AgentRunResult execution={execution}>
+            {needsClarification ? (
+              <div className="rounded-2xl border border-[#99d5ca] bg-[#f0fbf8] p-5">
+                <p className="text-xs font-black uppercase tracking-[0.14em] text-[#0f766e]">预问诊追问</p>
+                <h3 className="mt-1 font-black text-[#173c38]">请补充这一项信息</h3>
+                <p className="mt-3 text-sm leading-6 text-[#4d7169]">{execution.final_answer}</p>
+                <textarea
+                  aria-label="补充预问诊信息"
+                  className="mt-4 min-h-24 w-full rounded-xl border border-[#b9d8d1] bg-white px-3 py-2 text-sm outline-none focus:border-[#0f766e]"
+                  disabled={submitting}
+                  onChange={(event) => setClarificationInput(event.target.value)}
+                  value={clarificationInput}
+                />
+                <button
+                  className="mt-3 rounded-xl bg-[#0f766e] px-4 py-2.5 text-sm font-bold text-white disabled:bg-[#a8bcb7]"
+                  disabled={!clarificationInput.trim() || submitting}
+                  onClick={submitClarification}
+                  type="button"
+                >
+                  {submitting ? "正在继续..." : "提交并继续"}
+                </button>
+              </div>
+            ) : null}
             {canConfirm ? (
               <div className="rounded-2xl border border-[#f2d58a] bg-[#fffbeb] p-5">
                 <p className="text-xs font-black uppercase tracking-[0.14em] text-[#b26c09]">下一步</p>
@@ -204,4 +269,26 @@ export default function AgentPage() {
       ) : null}
     </div>
   );
+}
+
+function inferBusinessDomain(input: string): BusinessDomain {
+  if (/报告|化验|检查单|检验|影像|体检|指标/.test(input)) return "health_record";
+  if (/用药|药品|药物|续方|处方|药店|库存|提醒|服药|购药/.test(input)) return "chronic_care";
+  return "preconsultation";
+}
+
+function initialInputPayload(
+  businessDomain: BusinessDomain,
+  input: string,
+): Record<string, unknown> {
+  if (businessDomain === "preconsultation") {
+    return {
+      triage_mode: "symptom_assessment",
+      chief_complaint: input,
+    };
+  }
+  if (businessDomain === "health_record") {
+    return { text: input, document_type: "medical_report" };
+  }
+  return {};
 }

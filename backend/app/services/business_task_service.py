@@ -426,7 +426,6 @@ class BusinessTaskService:
         )
         task.current_run_id = run_id
         task.status = "running"
-        task.user_input = user_input
         task.input_payload = merged_payload
         self.db.add(run)
         workflow: UnifiedHealthGraph | None = None

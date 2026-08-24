@@ -275,7 +275,10 @@ def test_openai_compatible_provider_uses_structured_http_contract(
         assert http_request.headers["authorization"] == "Bearer secret-from-env"
         body = json.loads(http_request.content)
         assert body["model"] == "example-model"
-        assert body["response_format"] == {"type": "json_object"}
+        assert body["response_format"]["type"] == "json_schema"
+        assert body["response_format"]["json_schema"]["name"] == "StructuredAnswer"
+        assert body["response_format"]["json_schema"]["strict"] is True
+        assert body["response_format"]["json_schema"]["schema"]["type"] == "object"
         return httpx.Response(
             200,
             json={
@@ -318,6 +321,129 @@ def test_openai_compatible_provider_uses_structured_http_contract(
     assert result.trace.output_tokens == 7
     assert result.trace.total_tokens == 18
     assert "secret-from-env" not in repr(provider)
+    client.close()
+
+
+def test_openai_compatible_provider_retries_schema_as_json_object(
+    model_request: ModelCallRequest,
+) -> None:
+    requests: list[dict[str, object]] = []
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        body = json.loads(http_request.content)
+        requests.append(body)
+        if body["response_format"]["type"] == "json_schema":
+            return httpx.Response(400, json={"error": {"message": "unsupported"}})
+        assert body["response_format"] == {"type": "json_object"}
+        assert "JSON Schema" in body["messages"][0]["content"]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "content": "Structured response.",
+                                    "requires_human_confirmation": True,
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 8,
+                    "completion_tokens": 5,
+                    "total_tokens": 13,
+                },
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleModelProvider(
+        api_base="https://model.example/v1",
+        api_key="secret-from-env",
+        model_name="example-model",
+        timeout_ms=1000,
+        client=client,
+    )
+
+    result = ModelGateway(provider).invoke(model_request, StructuredAnswer)
+
+    assert result.trace.success is True
+    assert result.trace.fallback_used is False
+    assert len(requests) == 2
+    client.close()
+
+
+def test_openai_compatible_provider_retries_empty_reasoning_as_no_thinking(
+    model_request: ModelCallRequest,
+) -> None:
+    requests: list[dict[str, object]] = []
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        body = json.loads(http_request.content)
+        requests.append(body)
+        if body.get("thinking") != {"type": "disabled"}:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "hidden reasoning only",
+                            },
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 8,
+                        "total_tokens": 18,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "content": "Structured response.",
+                                    "requires_human_confirmation": True,
+                                }
+                            )
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 6,
+                    "total_tokens": 16,
+                },
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleModelProvider(
+        api_base="https://model.example/v1",
+        api_key="secret-from-env",
+        model_name="reasoning-model",
+        timeout_ms=1000,
+        client=client,
+    )
+
+    result = ModelGateway(provider).invoke(model_request, StructuredAnswer)
+
+    assert result.trace.success is True
+    assert result.trace.fallback_used is False
+    assert result.trace.total_tokens == 16
+    assert len(requests) == 2
+    assert requests[1]["thinking"] == {"type": "disabled"}
     client.close()
 
 

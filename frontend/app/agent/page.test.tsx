@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import AgentPage from "@/app/agent/page";
 import { MemberSwitcher } from "@/components/MemberSwitcher";
 import { MemberProvider } from "@/components/providers/MemberProvider";
-import { makeAgentExecution, testMembers } from "@/lib/agentTestFixtures";
+import { makeBusinessExecution, testMembers } from "@/lib/agentTestFixtures";
 
 afterEach(() => {
   cleanup();
@@ -15,7 +15,7 @@ afterEach(() => {
 describe("AgentPage", () => {
   it("starts with an empty state and submits a natural-language question", async () => {
     const userInput = "我爸的降压药快吃完了，帮我看看能不能续方。";
-    const fetchMock = runtimeFetch(makeAgentExecution());
+    const fetchMock = runtimeFetch(makeBusinessExecution());
     vi.stubGlobal("fetch", fetchMock);
     renderPage();
 
@@ -42,13 +42,14 @@ describe("AgentPage", () => {
       member_id: "member-father",
       user_input: userInput,
       human_confirmation_granted: false,
+      business_domain: "chronic_care",
     });
     expect(body.medication_name).toBeUndefined();
     expect(body.city).toBeUndefined();
   });
 
   it("renders a grounded answer and sends the initial unconfirmed contract", async () => {
-    const execution = makeAgentExecution();
+    const execution = makeBusinessExecution();
     const fetchMock = runtimeFetch(execution);
     vi.stubGlobal("fetch", fetchMock);
     renderPage();
@@ -57,7 +58,7 @@ describe("AgentPage", () => {
 
     expect(await screen.findByText("整理结果")).toBeTruthy();
     expect(screen.getByText("信息已经整理好了")).toBeTruthy();
-    expect(screen.getByText(execution.artifacts.run_trace.final_answer.content)).toBeTruthy();
+    expect(screen.getByText(execution.final_answer)).toBeTruthy();
     expect(screen.getByText("参考信息")).toBeTruthy();
     expect(screen.getByText("安全提示")).toBeTruthy();
     expect(screen.queryByText("DRAFT")).toBeNull();
@@ -77,13 +78,13 @@ describe("AgentPage", () => {
   });
 
   it("continues only after the user-readable acknowledgement", async () => {
-    const initial = makeAgentExecution({ intent: "reminder" });
-    const continued = makeAgentExecution({
+    const initial = makeBusinessExecution({ intent: "reminder" });
+    const continued = makeBusinessExecution({
       runId: "run-3b-continued",
       status: "completed",
       confirmationPresent: true,
       intent: "reminder",
-      finalAnswer: "本地提醒草稿已创建，尚未提交到外部系统。",
+      finalAnswer: "用药提醒准备已完成，未执行外部操作。",
     });
     const fetchMock = runtimeFetch(initial, continued);
     vi.stubGlobal("fetch", fetchMock);
@@ -96,7 +97,7 @@ describe("AgentPage", () => {
     await userEvent.click(screen.getByRole("checkbox", { name: "确认继续" }));
     await userEvent.click(confirmButton);
 
-    expect(await screen.findByText("我已经根据现有健康记录整理了用药提醒准备内容。")).toBeTruthy();
+    expect(await screen.findByText("用药提醒准备已完成，未执行外部操作。")).toBeTruthy();
     expect(screen.getByText("这次咨询已完成")).toBeTruthy();
     expect(screen.getByText("这次整理已经完成，可以回看这次咨询结果。")).toBeTruthy();
     expect(screen.queryByText("相关信息已经整理好，下一步需要你确认后才能继续。")).toBeNull();
@@ -112,19 +113,19 @@ describe("AgentPage", () => {
   });
 
   it("clears the previous result when the selected member changes", async () => {
-    const execution = makeAgentExecution();
+    const execution = makeBusinessExecution();
     vi.stubGlobal("fetch", runtimeFetch(execution));
     renderPage();
 
     await submitPrompt("我爸的降压药快吃完了，帮我看看能不能续方。");
-    expect(await screen.findByText(execution.artifacts.run_trace.final_answer.content)).toBeTruthy();
+    expect(await screen.findByText(execution.final_answer)).toBeTruthy();
 
     await userEvent.selectOptions(screen.getByLabelText("当前家庭成员"), "member-mother");
-    await waitFor(() => expect(screen.queryByText(execution.artifacts.run_trace.final_answer.content)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(execution.final_answer)).toBeNull());
   });
 
   it("ignores an in-flight response after the member changes", async () => {
-    const execution = makeAgentExecution();
+    const execution = makeBusinessExecution();
     let resolveRun: ((response: Response) => void) | undefined;
     const pendingRun = new Promise<Response>((resolve) => { resolveRun = resolve; });
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -132,7 +133,7 @@ describe("AgentPage", () => {
       if (url.endsWith("/api/family-members")) {
         return Promise.resolve(jsonResponse({ items: testMembers }));
       }
-      if (url.endsWith("/api/agent-runs") && init?.method === "POST") {
+      if (url.endsWith("/api/business-tasks") && init?.method === "POST") {
         return pendingRun;
       }
       throw new Error(`unexpected request: ${url}`);
@@ -148,12 +149,12 @@ describe("AgentPage", () => {
       await pendingRun;
     });
 
-    expect(screen.queryByText(execution.artifacts.run_trace.final_answer.content)).toBeNull();
+    expect(screen.queryByText(execution.final_answer)).toBeNull();
     expect(screen.getByText("正在为：陈母")).toBeTruthy();
   });
 
   it("does not offer a business confirmation after a safety block", async () => {
-    const blocked = makeAgentExecution({
+    const blocked = makeBusinessExecution({
       status: "blocked",
       blocked: true,
       waitingForConfirmation: false,
@@ -172,14 +173,66 @@ describe("AgentPage", () => {
 
   it("projects internal backend answer language into a user-readable result", async () => {
     const internalAnswer = "Prepared a local refill result from sources: health_profiles, prescriptions, medicine_box_items. No hospital, purchase, payment, or reminder action was submitted.";
-    vi.stubGlobal("fetch", runtimeFetch(makeAgentExecution({ finalAnswer: internalAnswer })));
+    vi.stubGlobal("fetch", runtimeFetch(makeBusinessExecution({
+      finalAnswer: internalAnswer,
+      degraded: true,
+    })));
     renderPage();
 
     await submitPrompt("请帮我整理父亲最近的用药记录");
 
-    expect(await screen.findByText("我已经根据家庭健康记录整理了续方准备所需的信息。")).toBeTruthy();
+    expect(await screen.findByText("本次回答生成发生降级，系统没有把内部结果作为医疗答复展示。请稍后重试或联系人工服务。")).toBeTruthy();
     expect(screen.queryByText(internalAnswer)).toBeNull();
     expect(screen.queryByText(/Prepared a local|No hospital, purchase/)).toBeNull();
+  });
+
+  it("shows a successful local-draft answer when backend state is not degraded", async () => {
+    const completedAnswer = "已记录为本地草稿，未向外部医院、药店或通知服务提交动作。";
+    vi.stubGlobal("fetch", runtimeFetch(makeBusinessExecution({
+      status: "completed",
+      finalAnswer: completedAnswer,
+      degraded: false,
+    })));
+    renderPage();
+
+    await submitPrompt("请整理一份健康记录草稿");
+
+    expect(await screen.findByText(completedAnswer)).toBeTruthy();
+    expect(screen.queryByText(/本次回答生成发生降级/)).toBeNull();
+  });
+
+  it("shows the four-stage pre-consultation flow and structured triage result", async () => {
+    const execution = makeBusinessExecution({ finalAnswer: "建议先由全科门诊评估；如症状加重请及时就医。" });
+    execution.task.business_domain = "preconsultation";
+    execution.triage_state = {
+      confirmed_slots: {
+        chief_complaint: "间歇咳嗽",
+        onset_time: "两天前",
+        duration: "每次几分钟",
+        severity: "轻微",
+        associated_symptoms: "没有",
+      },
+      missing_slots: [],
+      assessment: {
+        urgency: "非急诊信息整理；如症状加重应及时就医",
+        diagnosis_provided: false,
+        department_candidates: [{ department: "general_medicine" }],
+      },
+    };
+    vi.stubGlobal("fetch", runtimeFetch(execution));
+    renderPage();
+
+    await submitPrompt("我最近间歇咳嗽，想做预问诊整理。");
+
+    expect(await screen.findByText("Agent 执行流程")).toBeTruthy();
+    expect(screen.getByText("意图识别")).toBeTruthy();
+    expect(screen.getByText("任务编排与 Agent 分配")).toBeTruthy();
+    expect(screen.getByText("真实 LLM 追问与回答生成")).toBeTruthy();
+    expect(screen.getByText("工具与 RAG 证据")).toBeTruthy();
+    expect(screen.getByText("已收集的预问诊信息")).toBeTruthy();
+    expect(screen.getByText("间歇咳嗽")).toBeTruthy();
+    expect(screen.getByText("全科/综合门诊")).toBeTruthy();
+    expect(screen.getByText("该结果来自规则与证据整理，不代表疾病诊断。")).toBeTruthy();
   });
 });
 
@@ -198,18 +251,18 @@ async function submitPrompt(userInput: string) {
   await userEvent.click(screen.getByRole("button", { name: "开始咨询" }));
 }
 
-function runtimeFetch(initial: ReturnType<typeof makeAgentExecution>, continued?: ReturnType<typeof makeAgentExecution>) {
+function runtimeFetch(initial: ReturnType<typeof makeBusinessExecution>, continued?: ReturnType<typeof makeBusinessExecution>) {
   let postCount = 0;
   return vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = requestUrl(input);
     if (url.endsWith("/api/family-members")) {
       return Promise.resolve(jsonResponse({ items: testMembers }));
     }
-    if (url.endsWith("/api/agent-runs") && init?.method === "POST") {
+    if (url.endsWith("/api/business-tasks") && init?.method === "POST") {
       postCount += 1;
       return Promise.resolve(jsonResponse(initial, 201));
     }
-    if (url.endsWith("/continue") && init?.method === "POST" && continued) {
+    if (url.endsWith("/confirm") && init?.method === "POST" && continued) {
       postCount += 1;
       return Promise.resolve(jsonResponse(continued, 201));
     }

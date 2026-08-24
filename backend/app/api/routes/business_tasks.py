@@ -24,6 +24,55 @@ from app.services.business_task_service import BusinessTaskExecution, BusinessTa
 router = APIRouter(prefix="/business-tasks")
 
 
+def _workflow_progress(state: dict) -> list[dict[str, object]]:
+    orchestration = state.get("orchestration_run")
+    orchestration = orchestration if isinstance(orchestration, dict) else {}
+    route = orchestration.get("route")
+    route = route if isinstance(route, dict) else {}
+    results = orchestration.get("results")
+    results = results if isinstance(results, list) else []
+    roles = [
+        str(item.get("agent_role"))
+        for item in results
+        if isinstance(item, dict) and item.get("agent_role")
+    ]
+    route_mode = str(route.get("route_mode") or "simple_single_domain")
+    intent = str(state.get("intent") or route.get("intent") or "unknown")
+    model_trace = state.get("model_call_trace")
+    model_trace = model_trace if isinstance(model_trace, dict) else {}
+    model_ok = bool(model_trace.get("success"))
+    source_count = len(state.get("source_refs", []))
+    return [
+        {
+            "stage": "intent",
+            "title": "意图识别",
+            "status": "completed",
+            "detail": f"识别为 {intent}，路由模式 {route_mode}",
+        },
+        {
+            "stage": "orchestration",
+            "title": "任务编排与 Agent 分配",
+            "status": "completed" if roles else "running",
+            "detail": (
+                "复杂任务由 Supervisor 有界调度：" if route_mode == "complex_cross_domain"
+                else "简单任务由 Router 直达："
+            ) + ("、".join(roles) if roles else "等待领域 Agent"),
+        },
+        {
+            "stage": "clarification",
+            "title": "真实 LLM 追问与回答生成",
+            "status": "running" if state.get("status") == "needs_clarification" else ("completed" if model_ok else "pending"),
+            "detail": "已通过结构化输出契约生成" if model_ok else "等待模型生成",
+        },
+        {
+            "stage": "evidence",
+            "title": "工具与 RAG 证据",
+            "status": "completed" if source_count else "pending",
+            "detail": f"已绑定 {source_count} 条可追溯来源" if source_count else "补齐问诊信息后检索",
+        },
+    ]
+
+
 def _summary(task: object) -> BusinessTaskSummaryResponse:
     return BusinessTaskSummaryResponse.model_validate(task)
 
@@ -50,6 +99,12 @@ def _execution_response(
         confirmation_state=str(state.get("confirmation_state") or "NONE"),
         confirmation_draft=state.get("confirmation_draft") or {},
         safety_flags=[str(item) for item in state.get("safety_flags", [])],
+        triage_state=(
+            state.get("triage_state")
+            if isinstance(state.get("triage_state"), dict)
+            else {}
+        ),
+        workflow_progress=_workflow_progress(state),
         scope_decision=(
             state.get("scope_decision")
             if isinstance(state.get("scope_decision"), dict)

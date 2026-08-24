@@ -10,6 +10,7 @@ evidence to the Supervisor.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any, Protocol
 
@@ -66,6 +67,15 @@ class RuntimeAgentContext(Protocol):
     def is_confirmation_target(self, agent_role: DomainAgentRole) -> bool: ...
 
     def set_final_answer(self, text: str) -> None: ...
+
+    def set_triage_state(self, triage_state: dict[str, Any]) -> None: ...
+
+    def generate_triage_clarification(
+        self,
+        *,
+        missing_slot: str,
+        triage_state: dict[str, Any],
+    ) -> str: ...
 
 
 class RuntimeDomainAgent(DomainAgent):
@@ -156,26 +166,50 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
         "create_confirmation_draft",
     )
 
+    _SYMPTOM_SLOTS = (
+        "chief_complaint",
+        "onset_time",
+        "duration",
+        "severity",
+        "associated_symptoms",
+    )
+
     @staticmethod
     def _triage_state(payload: Mapping[str, Any]) -> dict[str, Any]:
         prior = payload.get("triage_state")
         state = dict(prior) if isinstance(prior, Mapping) else {}
         confirmed = state.get("confirmed_slots")
         confirmed_slots = dict(confirmed) if isinstance(confirmed, Mapping) else {}
-        symptoms = str(
+        chief_complaint = str(
             payload.get("symptoms")
             or payload.get("chief_complaint")
-            or confirmed_slots.get("symptoms")
+            or confirmed_slots.get("chief_complaint")
             or ""
         ).strip()
-        if symptoms:
-            confirmed_slots["symptoms"] = symptoms
-        missing_slots = [] if symptoms else ["symptoms"]
+        if chief_complaint:
+            confirmed_slots["chief_complaint"] = chief_complaint
+
+        symptom_assessment = payload.get("triage_mode") == "symptom_assessment"
+        required_slots = (
+            RuntimeTriageAgent._SYMPTOM_SLOTS
+            if symptom_assessment
+            else ("chief_complaint",)
+        )
+        for slot in required_slots:
+            value = str(payload.get(slot) or confirmed_slots.get(slot) or "").strip()
+            if value:
+                confirmed_slots[slot] = value
+        missing_slots = [slot for slot in required_slots if slot not in confirmed_slots]
         return {
             "confirmed_slots": confirmed_slots,
             "missing_slots": missing_slots,
             "clarification_turn": int(state.get("clarification_turn", 0))
             + (1 if missing_slots else 0),
+            "clarification_history": (
+                list(state.get("clarification_history", []))
+                if isinstance(state.get("clarification_history"), list)
+                else []
+            ),
         }
 
     def _execute(self, agent_input: DomainAgentInput) -> AgentTaskResult:
@@ -186,6 +220,12 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
                     facts={"workflow_action": "no_confirmation_action_for_role"},
                 )
             if self.runtime.execute_confirmed_action(self.role):
+                self.runtime.set_final_answer(
+                    "预问诊信息已完成结构化整理。当前规则检查未触发已配置的红旗信号，"
+                    "可优先由全科或综合门诊进一步评估；如症状持续或加重，应及时就医，"
+                    "情况明显恶化时请联系急救服务。"
+                    "以上仅用于就医准备，不是疾病诊断。"
+                )
                 return self._result(
                     agent_input,
                     facts={"workflow_action": "execute_confirmed_consultation"},
@@ -198,18 +238,33 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
             )
 
         triage_state = self._triage_state(self.runtime.input_payload)
+        self.runtime.set_triage_state(triage_state)
         if triage_state["missing_slots"]:
-            self.runtime.set_final_answer(
-                "请补充需要整理的症状或主要不适；系统只做症状整理和就医准备，不作诊断。"
+            next_slot = triage_state["missing_slots"][0]
+            question = self.runtime.generate_triage_clarification(
+                missing_slot=next_slot,
+                triage_state=triage_state,
             )
+            history = triage_state.get("clarification_history")
+            clarification_history = list(history) if isinstance(history, list) else []
+            clarification_history.append(
+                {
+                    "turn": triage_state["clarification_turn"],
+                    "slot": next_slot,
+                    "question": question,
+                    "generated_by": "model_gateway",
+                }
+            )
+            triage_state["clarification_history"] = clarification_history
+            self.runtime.set_final_answer(question)
             return self._result(
                 agent_input,
                 status="needs_clarification",
                 facts={
-                    "workflow_action": "request_triage_symptoms",
+                    "workflow_action": "request_triage_slots",
                     "triage_state": triage_state,
                 },
-                missing_information=("symptoms",),
+                missing_information=(next_slot,),
             )
 
         profile = self._call(
@@ -273,6 +328,14 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
         if isinstance(slots, AgentTaskResult):
             return slots
 
+        triage_state["assessment"] = {
+            "risk_level": "no_red_flag_detected",
+            "urgency": "非急诊信息整理；如症状加重或出现红旗表现，应立即转急诊或急救服务",
+            "department_candidates": department_data.get("candidates", []),
+            "diagnosis_provided": False,
+        }
+        self.runtime.set_triage_state(triage_state)
+
         draft = self._call(
             agent_input,
             tool_name="consultation_prepare_draft",
@@ -282,8 +345,8 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
                 "user_id": self.runtime.user_id,
                 "member_id": self.runtime.member_id,
                 "payload": {
-                    "chief_complaint": payload.get("chief_complaint", payload.get("symptoms", "")),
-                    "symptoms": payload.get("symptoms", ""),
+                    "chief_complaint": triage_state["confirmed_slots"].get("chief_complaint", ""),
+                    "symptoms": triage_state["confirmed_slots"],
                     "medication_changes": payload.get("medication_changes", ""),
                     "materials": payload.get("materials", []),
                 },
@@ -299,7 +362,10 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
                 tool_name="create_confirmation_draft",
                 summary="已整理复诊材料、科室和可选时间，生成待确认的复诊申请草稿。",
                 payload={
-                    "draft_content": self._data(draft).get("data", {}),
+                    "draft_content": json.dumps(
+                        self._data(draft).get("data", {}),
+                        ensure_ascii=False,
+                    ),
                     "profile": self._data(profile),
                     "knowledge": self._data(knowledge),
                     "department_candidates": department_data.get("candidates", []),

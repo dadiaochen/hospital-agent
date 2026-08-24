@@ -299,3 +299,11 @@ UX-09 没有新增 HTTP 路径、数据库字段或外部动作。前端真实�
 - `POST /api/family-members/{member_id}/reports`：JSON 上传文本、PDF 或图像内容，立即返回 `ready` 报告与结构化指标数量；不接受由客户端声明的诊断或治疗结论。
 - `GET /api/family-members/{member_id}/reports`：按当前用户和成员返回报告历史；`GET /.../{report_id}` 返回章节、Markdown 表格投影、指标、来源和固定安全提示。
 - 已移除报告专用确认与健康记录事件写入 API；处方和有外部副作用的动作仍沿用既有确认接口。
+
+## 患者端统一任务接口
+
+AI 健康助手使用 `POST /api/business-tasks`，补充预问诊信息使用 `POST /api/business-tasks/{task_id}/clarify`，确认受保护草稿使用 `POST /api/business-tasks/{task_id}/confirm`。执行响应新增 `triage_state`，包含 `confirmed_slots`、`missing_slots` 和 `clarification_turn`；`task.idempotency_key` 与 Checkpoint/确认版本一并返回，用于同一任务的安全续跑。旧 `/api/agent-runs` 继续用于历史运行与冻结产物兼容查询，不再是患者端新咨询入口。
+
+`task.user_input` 固定表示首次主诉，澄清接口的 `user_input` 仅表示本轮补充内容，不得覆盖任务主诉；补充结果按 `input_payload` 的当前缺失槽位合并。预问诊确认请求中的 `payload.draft_content` 为非空 JSON 字符串，确认后只创建本地草稿，不提交医院外部动作。
+
+执行响应现同时返回 `workflow_progress` 与扩展后的 `triage_state`。`workflow_progress` 固定包含意图识别、任务编排与 Agent 分配、真实 LLM 追问/回答、工具与 RAG 证据四个展示阶段；它是服务端运行状态的用户可读投影，不能由客户端写入。`triage_state` 可包含 `clarification_history` 和 `assessment`，后者只给出规则紧急度、科室候选与 `diagnosis_provided=false`，不构成诊断。确认续跑后仍返回已冻结的五槽位和来源引用。

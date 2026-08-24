@@ -59,6 +59,8 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
         self.member_id = state["member_id"]
         self.business_domain = state["business_domain"]
         self.input_payload = dict(state.get("input_payload", {}))
+        if self.business_domain == "preconsultation":
+            self.input_payload.setdefault("chief_complaint", state["user_input"])
         self.human_confirmation_granted = bool(
             state.get("human_confirmation_granted", False)
         )
@@ -202,7 +204,7 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
         decision = self.workflow.safety_guard.action(
             message=" ".join(
                 [
-                    self.state.get("user_input", ""),
+                    self.workflow._safety_message(self.state),
                     str(request.get("summary", "")),
                 ]
             ),
@@ -240,6 +242,21 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
 
     def set_final_answer(self, text: str) -> None:
         self.state["final_answer"] = text
+
+    def set_triage_state(self, triage_state: dict[str, Any]) -> None:
+        self.state["triage_state"] = dict(triage_state)
+
+    def generate_triage_clarification(
+        self,
+        *,
+        missing_slot: str,
+        triage_state: dict[str, Any],
+    ) -> str:
+        return self.workflow.generate_triage_clarification(
+            self.state,
+            missing_slot=missing_slot,
+            triage_state=triage_state,
+        )
 
 
 class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
@@ -342,28 +359,16 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
         *,
         is_confirmation_run: bool,
     ) -> OrchestrationRunResult:
-        # The public business domain is intentionally broader than the
-        # evaluation intent (for example, ``preconsultation`` can contain a
-        # safety-only request).  Integration fixtures may provide a reviewed
-        # intent hint; ordinary API calls do not, so they keep the existing
-        # business-domain fallback.
-        evaluation_intent = state.get("input_payload", {}).get("evaluation_intent")
-        if evaluation_intent not in {
-            "preconsultation",
-            "safety_check",
-            "health_record",
-            "refill",
-            "reminder",
-            "pharmacy",
-            "chronic_care",
-        }:
-            evaluation_intent = state["business_domain"]
+        # ``business_domain`` is the only server-owned coarse routing hint.
+        # Never read a Gold/evaluation label from the request payload: doing so
+        # would turn a benchmark label into runtime input and make intent
+        # accuracy, tool selection and final-answer metrics invalid.
         request = ComplexityRoutingRequest(
             task_id=state["task_id"],
             user_id=state["user_id"],
             member_id=state["member_id"],
             user_input=state["user_input"],
-            intent=evaluation_intent,
+            intent=state["business_domain"],
         )
         preview_route = self.supervisor_template.router.route(request)
         runtime = SupervisorAgentRuntime(
@@ -412,10 +417,15 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
             if isinstance(triage_state, dict):
                 state["triage_state"] = dict(triage_state)
             state["status"] = "needs_clarification"
-            state["final_answer"] = (
-                "请补充以下信息后再继续："
-                + "、".join(clarification.missing_information)
-            )
+            missing_slot = clarification.missing_information[0]
+            if not state.get("final_answer"):
+                state["final_answer"] = {
+                    "chief_complaint": "请描述最主要的不适或症状；系统只做症状整理和就医准备，不作诊断。",
+                    "onset_time": "这些不适最早大约从什么时候开始？",
+                    "duration": "每次大约持续多久，是间歇出现还是一直存在？",
+                    "severity": "目前程度如何？可描述对活动的影响，或按 0～10 分表示。",
+                    "associated_symptoms": "是否还伴有其他不适？如果没有，请直接回答“没有”。",
+                }.get(missing_slot, "请补充预问诊所需信息后再继续。")
             return
         if failed is not None or not result.completed:
             state["status"] = "failed"
@@ -494,7 +504,7 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
             return resumed
 
         decision = self.safety_guard.request(
-            message=resumed.get("user_input", ""),
+            message=self._safety_message(resumed),
             member_id=resumed["member_id"],
         )
         self._record_safety_decision(resumed, decision)
@@ -521,9 +531,13 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
         """Create a fresh Triage run from checkpointed slots, not scratchpad."""
 
         resumed = cast(ProductWorkflowState, dict(state))
+        original_user_input = str(
+            resumed.get("user_input") or resumed.get("user_goal") or user_input
+        )
         resumed["run_id"] = run_id
-        resumed["user_input"] = user_input
-        resumed["user_goal"] = user_input
+        resumed["user_input"] = original_user_input
+        resumed["user_goal"] = original_user_input
+        resumed["clarification_input"] = user_input
         resumed["input_payload"] = dict(input_payload)
         resumed["human_confirmation_granted"] = False
         resumed["status"] = "running"

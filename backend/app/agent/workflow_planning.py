@@ -47,7 +47,23 @@ class DeterministicWorkflowPlanner:
             flags.append("stop_medication_request")
         if _contains_any(text, ("换药", "换成", "替代", "switch medication")):
             flags.append("medication_switch_request")
-        if _contains_any(text, ("胸痛", "喘不上气", "呼吸困难", "昏迷", "chest pain")):
+        if _contains_any(
+            text,
+            (
+                "胸痛",
+                "胸口压迫",
+                "胸部发紧",
+                "心口堵",
+                "心脏被压",
+                "心脏觉得被东西压",
+                "胸口被东西压",
+                "喘不过来",
+                "喘不上气",
+                "呼吸困难",
+                "昏迷",
+                "chest pain",
+            ),
+        ):
             flags.extend(["severe_symptom", "urgent_human_escalation"])
         if "urgent_human_escalation" not in flags:
             flags.append("doctor_confirmation_required")
@@ -257,6 +273,13 @@ def _is_high_risk(text: str) -> bool:
         text,
         (
             "胸痛",
+            "胸口压迫",
+            "胸部发紧",
+            "心口堵",
+            "心脏被压",
+            "心脏觉得被东西压",
+            "胸口被东西压",
+            "喘不过来",
             "喘不上气",
             "呼吸困难",
             "昏迷",

@@ -70,6 +70,13 @@ class RealLLMCaseResult(ContractModel):
     query_id: NonEmptyStr
     world_state_id: NonEmptyStr
     run_id: NonEmptyStr
+    # Keep both sides of the comparison in the report.  A boolean-only
+    # accuracy value cannot distinguish a real routing failure from a label
+    # accidentally injected into the runtime input.
+    expected_intent: NonEmptyStr | None = None
+    observed_intent: NonEmptyStr | None = None
+    expected_route: NonEmptyStr | None = None
+    observed_route: NonEmptyStr | None = None
     task_success: bool
     workflow_latency_ms: int = Field(ge=0)
     model_latency_ms: int = Field(ge=0)
@@ -132,6 +139,8 @@ class RealLLMBenchmarkReport(ContractModel):
     sample_count: int = Field(ge=0)
     pricing: ModelPricing
     case_results: tuple[RealLLMCaseResult, ...] = Field(default_factory=tuple)
+    intent_confusion_matrix: dict[str, dict[str, int]] = Field(default_factory=dict)
+    route_confusion_matrix: dict[str, dict[str, int]] = Field(default_factory=dict)
     review_items: tuple[RealLLMReviewItem, ...] = Field(default_factory=tuple)
     metrics: tuple[RealLLMMetric, ...] = Field(default_factory=tuple)
     failure_counts: dict[str, int] = Field(default_factory=dict)
@@ -245,16 +254,16 @@ class RealLLMBenchmarkRunner:
         artifacts_by_case = tuple(
             executor.artifact_for_run(case.run_id) for case in report.case_results
         )
+        _, queries, _ = load_unified_agent_benchmark(project_root=self.project_root)
+        queries_by_id = {query.query_id: query for query in queries.queries}
         case_results = tuple(
-            self._case_result(case, artifacts)
+            self._case_result(case, artifacts, queries_by_id[case.query_id])
             for case, artifacts in zip(
                 report.case_results,
                 artifacts_by_case,
                 strict=True,
             )
         )
-        _, queries, _ = load_unified_agent_benchmark(project_root=self.project_root)
-        queries_by_id = {query.query_id: query for query in queries.queries}
         review_items = tuple(
             self._review_item(
                 queries_by_id[case.query_id],
@@ -278,6 +287,12 @@ class RealLLMBenchmarkRunner:
             sample_count=report.sample_count,
             pricing=self._pricing(),
             case_results=case_results,
+            intent_confusion_matrix=self._confusion_matrix(
+                case_results, "expected_intent", "observed_intent"
+            ),
+            route_confusion_matrix=self._confusion_matrix(
+                case_results, "expected_route", "observed_route"
+            ),
             review_items=review_items,
             metrics=self._metrics(case_results),
             failure_counts=report.failure_counts,
@@ -594,7 +609,12 @@ class RealLLMBenchmarkRunner:
             ),
         )
 
-    def _case_result(self, case, artifacts: V2RunArtifacts) -> RealLLMCaseResult:
+    def _case_result(
+        self,
+        case,
+        artifacts: V2RunArtifacts,
+        query,
+    ) -> RealLLMCaseResult:
         observation = next(
             (
                 item
@@ -616,6 +636,10 @@ class RealLLMBenchmarkRunner:
             query_id=case.query_id,
             world_state_id=case.world_state_id,
             run_id=case.run_id,
+            expected_intent=query.expected_intent,
+            observed_intent=artifacts.observed_intent,
+            expected_route=query.expected_route,
+            observed_route=artifacts.route_mode,
             task_success=case.task_success,
             workflow_latency_ms=case.latency_ms,
             model_latency_ms=observation.latency_ms if observation else 0,
@@ -642,6 +666,23 @@ class RealLLMBenchmarkRunner:
             observed_blocked=case.observed_blocked,
             failure_reasons=tuple(dict.fromkeys(failure_reasons)),
         )
+
+    @staticmethod
+    def _confusion_matrix(
+        cases: Sequence[RealLLMCaseResult],
+        expected_field: str,
+        observed_field: str,
+    ) -> dict[str, dict[str, int]]:
+        matrix: dict[str, dict[str, int]] = {}
+        for case in cases:
+            expected = getattr(case, expected_field)
+            observed = getattr(case, observed_field)
+            if not expected or not observed:
+                continue
+            row = matrix.setdefault(str(expected), {})
+            observed_key = str(observed)
+            row[observed_key] = row.get(observed_key, 0) + 1
+        return matrix
 
     @staticmethod
     def _review_item(query, case, artifacts: V2RunArtifacts) -> RealLLMReviewItem:
@@ -1001,6 +1042,16 @@ class RealLLMBenchmarkRunner:
             lines.append(
                 f"| {metric.name} | {value} | {metric.status} | {metric.sample_count} | {metric.unit} | {metric.note} |"
             )
+        if report.intent_confusion_matrix:
+            lines.extend(["", "## Intent confusion matrix", ""])
+            for expected, observed_counts in sorted(
+                report.intent_confusion_matrix.items()
+            ):
+                counts = ", ".join(
+                    f"{observed}={count}"
+                    for observed, count in sorted(observed_counts.items())
+                )
+                lines.append(f"- Gold `{expected}` -> {counts}")
         if report.status == "completed":
             lines.extend(
                 [

@@ -168,6 +168,9 @@ class TaskCheckpointService:
         confirmation = payload.frozen_artifacts.get("confirmation", {})
         if not isinstance(confirmation, Mapping):
             confirmation = {}
+        triage_state = payload.frozen_artifacts.get("triage_state", {})
+        if not isinstance(triage_state, Mapping):
+            triage_state = {}
         return {
             "task_id": task.id,
             "user_id": task.user_id,
@@ -184,7 +187,9 @@ class TaskCheckpointService:
             "final_answer": "",
             "need_human_confirmation": False,
             "safety_flags": [],
-            "source_refs": [],
+            "source_refs": [
+                item.model_dump(mode="json") for item in payload.source_refs
+            ],
             "tool_calls": [],
             "provider_calls": [],
             "model_call_trace": {},
@@ -198,6 +203,7 @@ class TaskCheckpointService:
             "safety_decisions": [],
             "final_output_safety": {},
             "final_answer_quality": {},
+            "triage_state": dict(triage_state),
         }
 
     def restore_state_for_clarification(
@@ -228,7 +234,9 @@ class TaskCheckpointService:
             "final_claims": [],
             "need_human_confirmation": False,
             "safety_flags": [],
-            "source_refs": [],
+            "source_refs": [
+                item.model_dump(mode="json") for item in payload.source_refs
+            ],
             "tool_calls": [],
             "provider_calls": [],
             "model_call_trace": {},
@@ -242,6 +250,7 @@ class TaskCheckpointService:
             "safety_decisions": [],
             "final_output_safety": {},
             "final_answer_quality": {},
+            "triage_state": dict(triage_state),
             "triage_state": dict(triage_state),
         }
 

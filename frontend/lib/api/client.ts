@@ -5,6 +5,8 @@ import type {
   AgentRunCreateRequest,
   AgentRunExecution,
   AgentToolCall,
+  BusinessDomain,
+  BusinessTaskExecution,
   ApiErrorBody,
   ConfirmationDraft,
   FamilyMember,
@@ -68,6 +70,11 @@ export const apiPaths = {
     `/api/agent-runs/${encodeURIComponent(runId)}/artifacts`,
   continueAgentRun: (runId: string) =>
     `/api/agent-runs/${encodeURIComponent(runId)}/continue`,
+  businessTasksRoot: "/api/business-tasks",
+  confirmBusinessTask: (taskId: string) =>
+    `/api/business-tasks/${encodeURIComponent(taskId)}/confirm`,
+  clarifyBusinessTask: (taskId: string) =>
+    `/api/business-tasks/${encodeURIComponent(taskId)}/clarify`,
   knowledgeSearch: (queryText: string, category: string) => {
     const query = new URLSearchParams({ q: queryText.trim() });
     if (category.trim()) query.set("category", category.trim());
@@ -375,6 +382,46 @@ export const api = {
     assertMemberScoped([result.run], memberId, "Agent 续跑结果");
     assertAgentArtifactsScoped(result.artifacts, memberId);
     return result;
+  },
+
+  async createBusinessTask(request: {
+    business_domain: BusinessDomain;
+    member_id: string;
+    user_input: string;
+    input_payload: Record<string, unknown>;
+    idempotency_key: string;
+  }): Promise<BusinessTaskExecution> {
+    return postJson<BusinessTaskExecution>(apiPaths.businessTasksRoot, {
+      ...request,
+      provider_mode: "mock",
+      human_confirmation_granted: false,
+    });
+  },
+
+  async confirmBusinessTask(
+    taskId: string,
+    request: {
+      idempotency_key: string;
+      checkpoint_version: number;
+      confirmation_version: number;
+    },
+  ): Promise<BusinessTaskExecution> {
+    return postJson<BusinessTaskExecution>(apiPaths.confirmBusinessTask(taskId), {
+      ...request,
+      human_confirmation_granted: true,
+    });
+  },
+
+  async clarifyBusinessTask(
+    taskId: string,
+    request: {
+      user_input: string;
+      input_payload: Record<string, unknown>;
+      idempotency_key: string;
+      checkpoint_version: number;
+    },
+  ): Promise<BusinessTaskExecution> {
+    return postJson<BusinessTaskExecution>(apiPaths.clarifyBusinessTask(taskId), request);
   },
 
   async searchKnowledge(

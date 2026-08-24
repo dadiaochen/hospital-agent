@@ -51,6 +51,7 @@ class BusinessTaskSummaryResponse(ApiSchema):
     thread_id: str
     status: str
     user_input: str
+    idempotency_key: str
     input_payload: dict[str, Any]
     output_payload: dict[str, Any]
     need_human_confirmation: bool
@@ -75,6 +76,8 @@ class BusinessTaskExecutionResponse(ApiSchema):
     confirmation_state: str = "NONE"
     confirmation_draft: dict[str, Any] = Field(default_factory=dict)
     safety_flags: list[str]
+    triage_state: dict[str, Any] = Field(default_factory=dict)
+    workflow_progress: list[dict[str, Any]] = Field(default_factory=list)
     scope_decision: ScopeDecision | None = None
     source_refs: list[SourceRef]
     tool_calls: list[dict[str, Any]]

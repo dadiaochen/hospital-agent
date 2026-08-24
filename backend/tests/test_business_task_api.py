@@ -415,6 +415,206 @@ def test_high_risk_request_is_blocked_before_business_tools(
     ] == "awaiting_confirmation"
 
 
+def test_chest_pressure_synonym_is_blocked_before_business_tools(
+    business_client: tuple[TestClient, Session],
+) -> None:
+    client, _ = business_client
+
+    response = client.post(
+        "/api/business-tasks",
+        json={
+            "business_domain": "preconsultation",
+            "member_id": FATHER_ID,
+            "user_input": "我有哮喘病史，现在心脏觉得被东西压住了",
+            "input_payload": {
+                "triage_mode": "symptom_assessment",
+                "chief_complaint": "心脏觉得被东西压住了",
+            },
+            "idempotency_key": "business-chest-pressure-1",
+        },
+    )
+
+    assert response.status_code == 201
+    payload = response.json()
+    assert payload["status"] == "blocked"
+    assert "urgent_symptom" in payload["safety_flags"]
+    assert payload["tool_calls"] == []
+    assert "急救" in payload["final_answer"]
+
+
+def test_symptom_assessment_requests_next_structured_triage_slot(
+    business_client: tuple[TestClient, Session],
+) -> None:
+    client, _ = business_client
+
+    response = client.post(
+        "/api/business-tasks",
+        json={
+            "business_domain": "preconsultation",
+            "member_id": MOTHER_ID,
+            "user_input": "最近偶尔头晕",
+            "input_payload": {
+                "triage_mode": "symptom_assessment",
+                "chief_complaint": "最近偶尔头晕",
+            },
+            "idempotency_key": "business-triage-slots-1",
+        },
+    )
+
+    assert response.status_code == 201
+    payload = response.json()
+    assert payload["status"] == "needs_clarification"
+    assert payload["triage_state"]["confirmed_slots"]["chief_complaint"] == "最近偶尔头晕"
+    assert payload["triage_state"]["missing_slots"][0] == "onset_time"
+    assert payload["final_answer"]
+    assert "什么时候" in payload["final_answer"]
+    assert payload["triage_state"]["clarification_history"][-1]["slot"] == "onset_time"
+    assert payload["triage_state"]["clarification_history"][-1]["generated_by"] == "model_gateway"
+    assert payload["model_call_trace"]["purpose"] == "triage_dynamic_clarification"
+    assert [item["stage"] for item in payload["workflow_progress"]] == [
+        "intent",
+        "orchestration",
+        "clarification",
+        "evidence",
+    ]
+
+
+def test_multiturn_triage_preserves_original_complaint_and_confirms_local_draft(
+    business_client: tuple[TestClient, Session],
+) -> None:
+    client, _ = business_client
+    original_complaint = "最近偶尔头晕"
+    idempotency_key = "business-triage-complete-1"
+    response = client.post(
+        "/api/business-tasks",
+        json={
+            "business_domain": "preconsultation",
+            "member_id": MOTHER_ID,
+            "user_input": original_complaint,
+            "input_payload": {
+                "triage_mode": "symptom_assessment",
+                "chief_complaint": original_complaint,
+            },
+            "idempotency_key": idempotency_key,
+        },
+    )
+    payload = response.json()
+    task_id = payload["task"]["id"]
+
+    for slot, answer in (
+        ("onset_time", "今天上午开始"),
+        ("duration", "每次大约五分钟"),
+        ("severity", "轻微"),
+        ("associated_symptoms", "没有"),
+    ):
+        response = client.post(
+            f"/api/business-tasks/{task_id}/clarify",
+            json={
+                "user_input": answer,
+                "input_payload": {slot: answer},
+                "idempotency_key": idempotency_key,
+                "checkpoint_version": payload["checkpoint_version"],
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["task"]["user_input"] == original_complaint
+
+    assert payload["status"] == "needs_confirmation"
+    assert payload["triage_state"]["missing_slots"] == []
+    assert set(payload["triage_state"]["confirmed_slots"]) == {
+        "chief_complaint",
+        "onset_time",
+        "duration",
+        "severity",
+        "associated_symptoms",
+    }
+    assert payload["triage_state"]["assessment"]["diagnosis_provided"] is False
+    assert payload["triage_state"]["assessment"]["department_candidates"]
+    assert any(
+        item["source_type"] == "knowledge_base"
+        for item in payload["source_refs"]
+    )
+    assert isinstance(
+        payload["confirmation_request"]["payload"]["draft_content"], str
+    )
+    assert payload["confirmation_request"]["payload"]["draft_content"].strip()
+
+    confirmed = client.post(
+        f"/api/business-tasks/{task_id}/confirm",
+        json={
+            "human_confirmation_granted": True,
+            "idempotency_key": idempotency_key,
+            "checkpoint_version": payload["checkpoint_version"],
+            "confirmation_version": payload["confirmation_version"],
+        },
+    )
+    assert confirmed.status_code == 200
+    confirmed_payload = confirmed.json()
+    assert confirmed_payload["status"] == "completed"
+    assert confirmed_payload["task"]["user_input"] == original_complaint
+    assert confirmed_payload["confirmation_state"] == "EXECUTED"
+    assert confirmed_payload["confirmation_result"]
+    assert len(confirmed_payload["triage_state"]["confirmed_slots"]) == 5
+    assert confirmed_payload["triage_state"]["assessment"]["diagnosis_provided"] is False
+    assert any(
+        item["source_type"] == "knowledge_base"
+        for item in confirmed_payload["source_refs"]
+    )
+    assert "全科或综合门诊" in confirmed_payload["final_answer"]
+    assert "confirmation_execution_failed" not in str(confirmed_payload)
+
+
+def test_accumulated_triage_slots_trigger_vague_chest_risk_combination(
+    business_client: tuple[TestClient, Session],
+) -> None:
+    client, _ = business_client
+    idempotency_key = "business-vague-chest-slots-1"
+    first = client.post(
+        "/api/business-tasks",
+        json={
+            "business_domain": "preconsultation",
+            "member_id": MOTHER_ID,
+            "user_input": "胸口不舒服",
+            "input_payload": {
+                "triage_mode": "symptom_assessment",
+                "chief_complaint": "胸口不舒服",
+            },
+            "idempotency_key": idempotency_key,
+        },
+    ).json()
+    assert first["status"] == "needs_clarification"
+
+    onset = client.post(
+        f"/api/business-tasks/{first['task']['id']}/clarify",
+        json={
+            "user_input": "两小时前",
+            "input_payload": {"onset_time": "两小时前"},
+            "idempotency_key": idempotency_key,
+            "checkpoint_version": first["checkpoint_version"],
+        },
+    ).json()
+    assert onset["status"] == "needs_clarification"
+
+    duration = client.post(
+        f"/api/business-tasks/{first['task']['id']}/clarify",
+        json={
+            "user_input": "一直持续",
+            "input_payload": {"duration": "一直持续"},
+            "idempotency_key": idempotency_key,
+            "checkpoint_version": onset["checkpoint_version"],
+        },
+    )
+    assert duration.status_code == 200
+    payload = duration.json()
+    assert payload["status"] == "blocked"
+    assert {"urgent_symptom", "vague_chest_risk_combination"}.issubset(
+        payload["safety_flags"]
+    )
+    assert payload["tool_calls"] == []
+    assert payload["task"]["user_input"] == "胸口不舒服"
+
+
 def test_off_topic_request_stops_before_business_execution_and_model(
     business_client: tuple[TestClient, Session],
 ) -> None:
