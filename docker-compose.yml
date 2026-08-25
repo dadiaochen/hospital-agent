@@ -41,6 +41,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       DEMO_USER_PHONE: ${DEMO_USER_PHONE:-13800000001}
+      REPORT_UPLOAD_DIR: /app/var/reports
       RAG_VECTOR_ENABLED: ${RAG_VECTOR_ENABLED:-false}
       RAG_EMBEDDING_PROVIDER: ${RAG_EMBEDDING_PROVIDER:-fastembed}
       RAG_EMBEDDING_MODEL: ${RAG_EMBEDDING_MODEL:-BAAI/bge-small-zh-v1.5}
@@ -52,11 +53,13 @@ services:
       MODEL_API_BASE: ${MODEL_API_BASE:-}
       MODEL_API_KEY: ${MODEL_API_KEY:-}
       MODEL_NAME: ${MODEL_NAME:-deterministic-local}
+      MODEL_THINKING_MODE: ${MODEL_THINKING_MODE:-disabled}
       MODEL_TIMEOUT_MS: ${MODEL_TIMEOUT_MS:-10000}
     ports:
       - "8000:8000"
     volumes:
       - ./var/demo:/app/var/demo
+      - ./var/reports:/app/var/reports
       - ./var/models:/app/var/models
     depends_on:
       postgres:

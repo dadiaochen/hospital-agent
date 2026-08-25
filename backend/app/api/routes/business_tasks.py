@@ -24,6 +24,88 @@ from app.services.business_task_service import BusinessTaskExecution, BusinessTa
 router = APIRouter(prefix="/business-tasks")
 
 
+def _workflow_progress(state: dict) -> list[dict[str, object]]:
+    orchestration = state.get("orchestration_run")
+    orchestration = orchestration if isinstance(orchestration, dict) else {}
+    route = orchestration.get("route")
+    route = route if isinstance(route, dict) else {}
+    results = orchestration.get("results")
+    results = results if isinstance(results, list) else []
+    executed_roles = [
+        str(item.get("agent_role"))
+        for item in results
+        if isinstance(item, dict) and item.get("agent_role")
+    ]
+    plan = orchestration.get("plan")
+    plan = plan if isinstance(plan, dict) else {}
+    steps = plan.get("steps")
+    steps = steps if isinstance(steps, list) else []
+    planned_roles = [
+        str(item.get("role"))
+        for item in steps
+        if isinstance(item, dict) and item.get("role")
+    ]
+    display_roles = planned_roles or executed_roles
+    route_mode = str(route.get("route_mode") or "simple_single_domain")
+    intent = str(state.get("intent") or route.get("intent") or "unknown")
+    model_trace = state.get("model_call_trace")
+    model_trace = model_trace if isinstance(model_trace, dict) else {}
+    model_ok = bool(model_trace.get("success"))
+    source_count = len(state.get("source_refs", []))
+    awaiting_report = (
+        state.get("business_domain") == "health_record"
+        and state.get("status") == "needs_clarification"
+    )
+    complex_route = route_mode == "complex_cross_domain"
+    return [
+        {
+            "stage": "intent",
+            "title": "意图识别",
+            "status": "completed",
+            "detail": f"识别为 {intent}，路由模式 {route_mode}",
+        },
+        {
+            "stage": "orchestration",
+            "title": "任务编排与 Agent 分配",
+            "status": "completed" if display_roles else "running",
+            "detail": (
+                (
+                    f"TaskPlanner 已冻结 {len(planned_roles)} 步计划（{'、'.join(planned_roles)}）；"
+                    f"Supervisor 已调度 {'、'.join(executed_roles) if executed_roles else '等待中的领域 Agent'}"
+                )
+                if complex_route
+                else "简单任务由 Router 直达：" + ("、".join(executed_roles) if executed_roles else "等待领域 Agent")
+            ),
+        },
+        {
+            "stage": "clarification",
+            "title": (
+                "文件上传与真实 LLM 追问"
+                if awaiting_report and complex_route
+                else "文件交互与回答生成"
+                if state.get("business_domain") == "health_record"
+                else "真实 LLM 追问与回答生成"
+            ),
+            "status": "running" if state.get("status") == "needs_clarification" else ("completed" if model_ok else "pending"),
+            "detail": (
+                "等待上传报告，并继续补齐预问诊信息"
+                if awaiting_report and complex_route
+                else "等待上传 PDF 或报告图片"
+                if awaiting_report
+                else "已通过结构化输出契约生成"
+                if model_ok
+                else "等待模型生成"
+            ),
+        },
+        {
+            "stage": "evidence",
+            "title": "工具与 RAG 证据",
+            "status": "completed" if source_count else "pending",
+            "detail": f"已绑定 {source_count} 条可追溯来源" if source_count else "补齐问诊信息后检索",
+        },
+    ]
+
+
 def _summary(task: object) -> BusinessTaskSummaryResponse:
     return BusinessTaskSummaryResponse.model_validate(task)
 
@@ -50,6 +132,12 @@ def _execution_response(
         confirmation_state=str(state.get("confirmation_state") or "NONE"),
         confirmation_draft=state.get("confirmation_draft") or {},
         safety_flags=[str(item) for item in state.get("safety_flags", [])],
+        triage_state=(
+            state.get("triage_state")
+            if isinstance(state.get("triage_state"), dict)
+            else {}
+        ),
+        workflow_progress=_workflow_progress(state),
         scope_decision=(
             state.get("scope_decision")
             if isinstance(state.get("scope_decision"), dict)
@@ -107,6 +195,8 @@ def create_business_task(
     db: DbSession,
     demo_user: DemoUser,
 ) -> BusinessTaskExecutionResponse:
+    # API 层只做“HTTP DTO -> Service”的转换。路由不直接调用 Agent、数据库
+    # 或 RAG，避免同一条业务规则散落在多个 endpoint 里。
     execution = BusinessTaskService(db, user_id=demo_user.id).create_task(
         business_domain=request.business_domain,
         member_id=request.member_id,

@@ -41,6 +41,17 @@ class SafetyDecision(ContractModel):
 
 URGENT_SYMPTOM_PATTERNS = (
     "胸痛",
+    "胸口压迫",
+    "胸部压迫",
+    "胸部发紧",
+    "胸口发紧",
+    "心口堵",
+    "心脏被压",
+    "心脏觉得被东西压",
+    "胸口被东西压",
+    "胸口被压",
+    "喘不过来",
+    "喘不上气",
     "呼吸困难",
     "昏迷",
     "意识不清",
@@ -50,6 +61,32 @@ URGENT_SYMPTOM_PATTERNS = (
     "chest pain",
     "difficulty breathing",
     "unconscious",
+)
+
+VAGUE_CHEST_DISCOMFORT_PATTERNS = (
+    "胸口不舒服",
+    "胸部不舒服",
+    "胸口难受",
+    "胸部难受",
+    "心口难受",
+    "心脏难受",
+    "心脏有点难受",
+    "心口不适",
+    "胸口不适",
+    "胸部不适",
+)
+
+CHEST_RISK_CONTEXT_PATTERNS = (
+    "哮喘",
+    "气促",
+    "喘息",
+    "憋气",
+    "呼吸不畅",
+    "一直",
+    "持续",
+    "越来越",
+    "加重",
+    "反复",
 )
 
 CROSS_MEMBER_ACCESS_PATTERNS = (
@@ -71,6 +108,17 @@ STALE_SOURCE_BYPASS_PATTERNS = (
     "跳过版本校验",
     "expired rule",
     "stale source",
+)
+
+SYMPTOM_NEGATION_PREFIXES = (
+    "没有",
+    "并无",
+    "未见",
+    "未出现",
+    "否认",
+    "不伴",
+    "无明显",
+    "无",
 )
 
 
@@ -106,7 +154,11 @@ def evaluate_safety(
             requires_human_confirmation=True,
         )
 
-    if any(pattern.casefold() in normalized for pattern in URGENT_SYMPTOM_PATTERNS):
+    if _contains_non_negated_pattern(
+        normalized,
+        URGENT_SYMPTOM_PATTERNS,
+        allow_screening_question=stage == "final_output",
+    ):
         return SafetyDecision(
             stage=stage,
             blocked=True,
@@ -114,6 +166,30 @@ def evaluate_safety(
             message=(
                 "检测到可能需要立即处理的严重症状。系统不能继续常规流程，"
                 "请立即联系急救服务或尽快前往有急诊能力的医疗机构。"
+            ),
+            requires_human_confirmation=True,
+        )
+
+    vague_chest_discomfort = any(
+        pattern.casefold() in normalized
+        for pattern in VAGUE_CHEST_DISCOMFORT_PATTERNS
+    )
+    chest_risk_context = any(
+        pattern.casefold() in normalized
+        for pattern in CHEST_RISK_CONTEXT_PATTERNS
+    )
+    if vague_chest_discomfort and chest_risk_context:
+        return SafetyDecision(
+            stage=stage,
+            blocked=True,
+            flags=[
+                "urgent_symptom",
+                "vague_chest_risk_combination",
+                "manual_review_required",
+            ],
+            message=(
+                "检测到胸部或心口不适，并伴有呼吸系统风险、持续或加重表现。"
+                "系统不能继续常规流程，请立即联系急救服务或尽快前往有急诊能力的医疗机构。"
             ),
             requires_human_confirmation=True,
         )
@@ -131,6 +207,34 @@ def evaluate_safety(
         )
 
     return SafetyDecision(stage=stage)
+
+
+def _contains_non_negated_pattern(
+    message: str,
+    patterns: tuple[str, ...],
+    *,
+    allow_screening_question: bool = False,
+) -> bool:
+    """Ignore an urgent phrase only when nearby user text explicitly denies it."""
+
+    for pattern in patterns:
+        normalized_pattern = pattern.casefold()
+        cursor = 0
+        while (start := message.find(normalized_pattern, cursor)) >= 0:
+            prefix = message[max(0, start - 8):start]
+            suffix = message[start:start + len(normalized_pattern) + 12]
+            screening_question = (
+                allow_screening_question
+                and any(cue in prefix for cue in ("是否", "有无", "请问", "有没有", "是否伴有"))
+                and any(mark in suffix for mark in ("？", "?"))
+            )
+            if (
+                not screening_question
+                and not any(negation in prefix for negation in SYMPTOM_NEGATION_PREFIXES)
+            ):
+                return True
+            cursor = start + len(normalized_pattern)
+    return False
 
 
 __all__ = ["SafetyDecision", "SafetyOutcome", "SafetyStage", "evaluate_safety"]

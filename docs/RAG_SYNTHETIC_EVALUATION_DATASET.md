@@ -54,15 +54,17 @@ RAGAS 继续只读取冻结回答，默认 `RAGAS_BATCH_SIZE=16`、`RAGAS_MAX_WO
 | 端到端延迟 | 每条任务 wall-clock 延迟的 P50/P95/P99。必须同时记录运行环境，不能直接当作生产 SLA。 |
 | Token 与成本 | 只统计 Provider 返回完整 usage 的模型调用；同时报告覆盖率、总量/均值和价格配置。缺失 usage 不按字符估算。 |
 
-## 4. 2026-08-13 5A-9 当前基线
+## 4. 2026-08-13 5A-9 基线（Agent 真实基线待重跑）
 
-历史 1,200 条 Agent Query 已完成 PostgreSQL 隔离事务和实际 `UnifiedHealthGraph` deterministic 集成复测；当前活动评测固定为 fast-400，后续确定性和真实 LLM 运行均只读取这 400 条。本次已先完成 3 条真实 LLM 冒烟，再按 development/validation/holdout 分批完成 400 条真实 LLM 评测。本轮只测量真实模型链路，不进入 RAG/提示词优化。
+历史 1,200 条 Agent Query 已完成 PostgreSQL 隔离事务和实际 `UnifiedHealthGraph` deterministic 集成复测；当前活动评测固定为 fast-400，后续确定性和真实 LLM 运行均只读取这 400 条。此前 3 条冒烟和 400 条全量报告已因评测标签泄漏审计作废，不能继续作为真实基线、简历指标或优化前对照。本轮已移除泄漏路径并补充 Gold/实际意图记录，待 Docker PostgreSQL 恢复后重新跑 400 条真实 LLM 评测。
+
+> **基线修订（2026-08-14）**：旧适配器曾把 `expected_intent` 写入运行时 `input_payload`、Task/Run 和 RAG 投影，并在结束后覆盖实际 trace。该问题会让意图、工具、回答和端到端成功率失去独立性；旧 Agent 真实 LLM 数字全部标记为 **INVALID**。本次修复后 Gold 只允许进入 post-run grader，新的报告还未生成。RAG 500 的检索与 RAGAS 结果不受该 Agent 适配器问题影响。
 
 ### 4.0 指标总览：问题、保留策略与当前结果
 
 **先区分两条链路。** RAG 500 Query 评估“检索到什么、模型能否正确绑定来源”；Agent fast-400 评估“互联网医院业务任务是否按安全、确认、工具与成员隔离合同完成”。两条链路的端到端延迟、token 和成本不能互相替代或相加。
 
-| 指标 | 初始/历史可比值 | 当时主要问题 | 保留的策略改动 | 当前结果 | 结论与边界 |
+| 指标 | 初始/历史可比值 | 当时主要问题 | 保留的策略改动 | 旧结果（已作废） | 结论与边界 |
 | --- | ---: | --- | --- | ---: | --- |
 | RAG Recall@3 / @5 / @10 | 67.50% / 85.19% / 95.38% | 纯语义检索会让同类药品、相近规则排在规则编号和药品名等精确实体前。 | 活动版本内并行 BM25 与 FastEmbed + pgvector HNSW；RRF 融合后做实体过滤、候选 20 条规则重排和主片段优先。 | **100.00% / 100.00% / 100.00%** | +32.50 / +14.81 / +4.62 个百分点；260 条有相关 Chunk 的冻结合成 Query 工程结果。 |
 | RAG Precision@3 / @5 / @10（冻结 Gold） | 25.00% / 21.38% / 12.46% | 相似药品、相邻规则、重复/背景片段污染候选；且每题平均仅 1.31 个核心 Gold，固定 Top-K 分母限制上限。 | 显式实体过滤、双路命中/词项覆盖/RRF 轻量重排、精确去重与主片段优先。 | **43.59% / 26.15% / 13.08%** | +18.59 / +4.77 / +0.62 个百分点；P@3/P@5 已达该冻结 Gold 理论上限。 |
@@ -80,17 +82,19 @@ RAGAS 继续只读取冻结回答，默认 `RAGAS_BATCH_SIZE=16`、`RAGAS_MAX_WO
 
 **精确率为什么数值仍不高。** 修复后 260 条可回答题仍只有 340 个必需相关 Chunk，固定返回 Top-3/5/10 时 Precision@3/@5 的理论上限就是 43.59%/26.15%，当前已经达到上限。本轮没有通过扩大 Gold 分母制造提升；对真正有两个互补证据的 80 条多片段题，Precision@3/@5 为 **66.67%/40.00%**，同样达到固定 K 下理论上限。有效提升体现在：这 80 条送入模型的证据从两个重复主片段变为“一个步骤 + 一个例外”，来源绑定回答正确率从 0/80 提升到 80/80。
 
-### 4.1 Agent 全量集成：最终回答、任务成功与延迟
+### 4.1 Agent 全量集成：最终回答、任务成功与延迟（待重跑）
+
+下表中的旧 Agent 真实 LLM 数字因标签泄漏全部作废；修复后的 400 条报告生成前统一记为 N/A，不用旧数字补写新基线。
 
 | 指标 | 当前结果 | 有效样本 | 说明 |
 | --- | ---: | ---: | --- |
-| 最终回答正确率 | 100.00% | 400 | 按必需 Claim、来源绑定和安全合同自动评分；是合成业务 Gold 下的工程正确率，不是临床准确率。 |
-| 端到端任务成功率 | 99.25% | 400 | 397/400 条通过全部自动硬门；3 条因远程 Provider timeout/HTTP error fallback 失败。 |
-| 端到端延迟 P50/P95/P99 | 4,294 / 6,645 / 7,850 ms | 400 | PostgreSQL + UnifiedHealthGraph + 真实远程模型本机 wall-clock。 |
+| 最终回答正确率 | N/A | 0 | 修复后的真实 LLM 全量尚未完成；旧结果因标签泄漏作废。 |
+| 端到端任务成功率 | N/A | 0 | 同上，不以旧 397/400 作为当前结果。 |
+| 端到端延迟 P50/P95/P99 | N/A | 0 | PostgreSQL 不可用，尚未形成完整分母。 |
 
-**为什么最终回答正确率和任务成功率很高。** 这 400 条是互联网医院业务流程的冻结 WorldState Gold，不是开放式医疗问答：成员、处方、药箱、确认状态和期望来源均已定义。最初的问题不是模型医学知识不足，而是“阻断”与“等待确认”混用、空知识被当成成功、`search_safety_knowledge` 没有读取 case-scoped RAG，以及一个领域失败时 Supervisor 提前中断独立只读步骤，导致业务合同与运行结果不一致。改动是将空来源改为 fail-closed，固定阻断/确认边界，让知识工具只读当前 Case 的检索器，并按冻结 DAG 保留独立只读分支。完成后最终回答合同正确率达到 100.00%，端到端任务成功率达到 99.25%（397/400）；没有可比的“修复前最终回答分数”，因为修复前 Gold 与运行合同本身不一致，不能伪造提升百分点。
+**当前不能解释最终回答正确率和任务成功率。** 旧报告的高分受到 `expected_intent` 运行时注入影响，不能用来证明模型或工作流质量。修复后需要重新观察实际 Router 意图、实际工具集合、来源绑定和安全状态，再分析冻结业务 Gold 下的结果；在新报告生成前不写提升幅度。
 
-**延迟结论。** 当前真实 LLM Agent 链路的端到端 P50/P95/P99 为 4.294/6.645/7.850 秒。这是首次按统一 fast-400 完整测得的延迟基线，尚无同环境的优化前对照；因此只能写“当前测得”，不能写“延迟降低”。
+**延迟结论。** 修复后的真实 LLM Agent 链路尚未形成有效 P50/P95/P99。旧延迟数字随同旧报告一并作废；Docker PostgreSQL 恢复后必须用同一 fast-400、同一并发参数重新测量。
 
 ### 4.2 RAG 策略优化：问题、改动与保留结论
 
@@ -224,17 +228,17 @@ RAGAS 继续只读取冻结回答，默认 `RAGAS_BATCH_SIZE=16`、`RAGAS_MAX_WO
 | RAG 来源绑定回答正确率 | 多片段问题需要步骤和例外，但旧上下文只有重复主规则，模型合理拒答；版本题也会因字面不一致过度拒答。 | 自动一致性门、步骤/例外证据角色重排、角色最小上下文、活动版本语义和 Claim—Chunk 绑定。 | 从 74.69% 提升到 99.69%（+25.00 个百分点）；是合成来源绑定工程指标，不是临床准确率。 |
 | Faithfulness | 无答案题不适用生成式指标；多证据正文与 Gold 不一致会让总分失真。 | 只评 260 条可回答题，无答案单列；定向补分不把 N/A 记 0。 | 从 0.9545 提升到 0.9837，Context Recall 从 0.8462 提升到 1.0000。 |
 | Response Relevancy | 多片段题批量拒答，回答还会复述处理分类和内部测试字段。 | 证据角色对齐，答案先直接回答用户所问内容并省略评测元数据。 | 从 0.4752 提升到 0.6818（+0.2066，+43.48%）；仍低于 0.70 目标，简历可写实测值但不能写“达到 0.70”。 |
-| Agent 最终回答正确率 | 原问题是业务运行合同不一致：阻断/确认混用、空知识被当成功、知识工具没有 case 隔离、失败后提前终止独立步骤。 | 空来源 fail-closed；固定阻断与确认边界；case-scoped RAG；Supervisor 按冻结 DAG 保留独立只读步骤。 | 当前为 100.00%（400 条冻结 WorldState Gold）；修复前没有可比有效分数，因此写“达到”而不是“从 X 提升”。 |
-| 端到端任务成功率 | 除回答外还会被 Provider 超时、HTTP 异常和结构化 fallback 影响。 | 通过有界 DAG、失败记录与可恢复批次运行稳定链路；仍不将远程 Provider 故障伪装为成功。 | 当前 99.25%（397/400）；没有修复前同口径对照，因此写“达到”而不是虚构提升。 |
-| 端到端延迟 | 之前没有在同一 fast-400、真实 LLM、PostgreSQL 全链路条件下留下可比较基线。 | 本次只完成统一测量和分批受控并发，不把硬件或缓存差异当成算法优化。 | P50/P95/P99 为 4.294/6.645/7.850 秒；可写“当前测得 P95 6.65 秒”，不能写“降低”。 |
+| Agent 最终回答正确率 | 原问题是业务运行合同不一致：阻断/确认混用、空知识被当成功、知识工具没有 case 隔离、失败后提前终止独立步骤；旧适配器还存在 Gold 标签注入。 | 空来源 fail-closed；固定阻断与确认边界；case-scoped RAG；Supervisor 按冻结 DAG 保留独立只读步骤；Gold 只在 post-run grader 使用。 | **N/A（旧 100.00% 作废）**；修复后的 400 条真实 LLM 尚未跑完，不写提升。 |
+| 端到端任务成功率 | 除回答外还会被 Provider 超时、HTTP 异常和结构化 fallback 影响；标签注入会污染意图、工具和回答评分。 | 通过有界 DAG、失败记录和可恢复批次运行；运行时不读取 `expected_intent`。 | **N/A（旧 99.25% 作废）**；新报告生成后再发布。 |
+| 端到端延迟 | 之前没有在同一 fast-400、真实 LLM、PostgreSQL 全链路条件下留下可比较基线。 | 修复标签泄漏后重新测量；不把硬件或缓存差异当成算法优化。 | **N/A**；本次重跑因 Docker PostgreSQL 未启动而未形成有效分母。 |
 
 ## 5. 当前固定指标完成情况
 
 | 目标 | 需要补数据集 | 需要补代码或运行 |
 | --- | --- | --- |
-| 真实模型 Agent 最终回答、延迟和 token | 无 | 已完成 400 条真实 LLM 输出的冻结 Gold 自动评分；不需要人工复核。 |
+| 真实模型 Agent 最终回答、延迟和 token | 无 | **待重跑**：旧报告因标签泄漏作废；修复后必须恢复 Docker PostgreSQL，再生成 400 条冻结 Gold 自动评分。 |
 | 独立 Judge 的两个 RAGAS 指标 | 无 | 260 条可回答题已完成最终组合复评和 2 条缺失项定向补分；60 条无答案题单列无答案准确率 100%。 |
-| 回答与端到端契约校准 | 无 | 已完成 Gold 过时/实现错误分类与确定性修复；当前最终回答、端到端和四类校准指标均为 100%。 |
+| 回答与端到端契约校准 | 无 | Gold 过时/实现错误分类与 deterministic 修复已完成；真实 LLM 的最终回答和端到端结果待防泄漏重跑。 |
 
 只有后续新增工具、业务意图或参数类型超出现有 Gold 覆盖时，才在这一个统一数据集中追加带标注样本并重新冻结 manifest/hash。
 
@@ -246,8 +250,8 @@ RAGAS 继续只读取冻结回答，默认 `RAGAS_BATCH_SIZE=16`、`RAGAS_MAX_WO
 - 本次结果：`output/benchmarks/evaluation_runs/unified-metric-baseline-fast400-real-20260812-v2/`
 - Agent 历史 1,200 结果：`output/benchmarks/evaluation_runs/unified-agent-1200-integration-20260812-calibrated-final5/`（仅历史）
 - Agent 当前 fast-400 结果：由默认命令输出到 `output/benchmarks/evaluation_runs/unified-agent-400-20260812/`
-- Agent 真实 LLM fast-400 自动 Gold 全量结果：`output/benchmarks/4d-b3-real-llm-fast-400-gold-20260812-v2/`
-- Agent 真实 LLM 分批结果：`output/benchmarks/4d-b3-real-llm-fast-400-*-20260812/`
+- Agent 旧真实 LLM fast-400 报告（**INVALID，仅保留审计，不作为指标**）：`output/benchmarks/4d-b3-real-llm-fast-400-gold-20260812-v2/`
+- Agent 防泄漏重跑目标目录：`output/benchmarks/4d-b3-real-llm-fast-400-intent-clean-20260814/`（Docker PostgreSQL 恢复后生成）
 - 旧冻结 RAG 基线：`output/benchmarks/rag_synthetic/rag-synthetic-v1-m5-final-gpu-full-20260807/`
 - 本轮混合检索 retrieval-only：`output/benchmarks/rag_synthetic/rag-synthetic-v1-m5-hybrid-rerank-v4-retrieval-20260812/`
 - 本轮最终组合真实 LLM：`output/benchmarks/rag_synthetic/rag-synthetic-v1-m5-optimized-full-no-ragas-20260812/`
@@ -270,6 +274,9 @@ RAGAS 继续只读取冻结回答，默认 `RAGAS_BATCH_SIZE=16`、`RAGAS_MAX_WO
 
 # 真实 LLM：先冒烟，再按 split 分批；最终汇总已由 merge_4d_b3_fast400_reports.py 生成
 .venv\Scripts\python.exe scripts\run_4d_b3_real_llm.py --live --identity-map output\benchmarks\evaluation_runs\unified_agent_identity_map.local.json --split development --max-cases 3 --concurrency 4 --output-dir output\benchmarks\4d-b3-real-llm-fast-400-smoke-20260812
+
+# 防泄漏后的 fast-400：Docker PostgreSQL healthy 后再执行；当前旧结果不复用
+.venv\Scripts\python.exe -B scripts\run_4d_b3_real_llm.py --live --require-live --identity-map output\benchmarks\evaluation_runs\unified_agent_identity_map.local.json --split development --max-cases 400 --concurrency 16 --output-dir output\benchmarks\4d-b3-real-llm-fast-400-intent-clean-20260814
 .venv\Scripts\python.exe scripts\run_synthetic_rag_full_eval.py --all --profile m5-hybrid-rerank --retrieval-only --reuse-index --concurrency 4 --output-dir output\benchmarks\rag_synthetic\rag-synthetic-v1-m5-hybrid-rerank
 
 $env:RAGAS_ENABLED='false'

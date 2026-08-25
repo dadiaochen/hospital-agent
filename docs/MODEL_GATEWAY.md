@@ -145,3 +145,5 @@ LLM Judge 不复用运行时 Gateway 做在线决策。若进行实验，只离�
 真实 token 只读取 provider 返回的完整 `usage`。成本只有在 `.env` 同时配置 `MODEL_INPUT_PRICE_PER_1M_USD` 和 `MODEL_OUTPUT_PRICE_PER_1M_USD` 时计算；缺少 usage 或价格就保持 `N/A`。真实模型失败后 fallback 成功时，报告仍记录 fallback，不能把 fallback 结果算成 primary 模型成功。
 
 对于默认开启 thinking 的 Provider，可以在 `.env` 设置 `MODEL_THINKING_MODE=disabled`。Gateway 只消费最终 `content`，不会把 `reasoning_content` 当作用户答案；如果最终 content 为空或不符合目标 Pydantic schema，仍按失败记录并 fallback。
+
+2026-08-25 增加空正文保护：当一次 HTTP 200 响应同时满足最终 `content` 为空、`reasoning_content` 非空且当前未禁用思考时，Gateway 对相同有界载荷追加一次 `thinking=disabled` 重试；仍不读取或泄露思考内容，重试结果也必须通过原目标 Schema 和安全检查。患者端 Triage 使用 `TriageClarificationDraft` 生成单个自然语言追问，缺失槽位由服务端固定；最终 `WorkflowFinalAnswerDraft` 对最多 9 条来源使用 2048-token 输出预算。合成 9 来源真实模型调用已验证 `fallback=false`。

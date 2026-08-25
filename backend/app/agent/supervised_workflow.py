@@ -1,15 +1,14 @@
-"""Patient-facing workflow whose business execution is owned by Supervisor.
+"""由 Supervisor 接管业务执行的患者端工作流。
 
-``FamilyHealthProductWorkflow`` remains available as a compatibility graph for
-older isolated tests.  This class owns the same safety, confirmation, Tool
-Registry and Model Gateway boundaries, but it does not call the old
-``preconsultation``/``chronic_care``/``health_record`` business nodes.  It
-creates fresh runtime domain Agents and lets the bounded Supervisor execute
-the selected roles.
+``FamilyHealthProductWorkflow`` 仍保留给较早的隔离测试兼容使用。本类沿用相同的
+安全、确认、Tool Registry 和 Model Gateway 边界，但不会调用旧的
+``preconsultation``、``chronic_care``、``health_record`` 业务节点；它会新建
+运行时领域 Agent，再由有界 Supervisor 执行本次选中的角色。
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, cast
 from uuid import uuid4
 
@@ -42,7 +41,7 @@ _PRIMARY_ROLE_BY_DOMAIN: dict[BusinessDomain, DomainAgentRole] = {
 
 
 class SupervisorAgentRuntime(RuntimeAgentContext):
-    """Per-run capability object passed to exactly one Agent set."""
+    """一次运行专属的能力对象，只传给本次创建的一组领域 Agent。"""
 
     def __init__(
         self,
@@ -59,6 +58,8 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
         self.member_id = state["member_id"]
         self.business_domain = state["business_domain"]
         self.input_payload = dict(state.get("input_payload", {}))
+        if self.business_domain == "preconsultation":
+            self.input_payload.setdefault("chief_complaint", state["user_input"])
         self.human_confirmation_granted = bool(
             state.get("human_confirmation_granted", False)
         )
@@ -139,12 +140,10 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
         }
 
     def should_prepare_confirmation(self, agent_role: DomainAgentRole) -> bool:
-        """Only the primary task role creates the single task draft.
+        """只有主业务角色可以创建本任务唯一的待确认草稿。
 
-        A cross-domain run may collect evidence from two Agents, but the
-        current task checkpoint has one confirmation scope.  The primary role
-        selected from the requested business domain owns that scope; other
-        Agents still execute their read-only work and return evidence.
+        跨领域运行可以由多个 Agent 收集证据，但当前任务 Checkpoint 只有一个确认
+        范围。因此由请求所属业务域确定主角色，其余角色仍可完成只读工作并返回证据。
         """
 
         return (
@@ -185,7 +184,7 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
         return isinstance(request, dict) and request.get("agent_role") == agent_role
 
     def execute_confirmed_action(self, agent_role: DomainAgentRole) -> bool:
-        """Run the protected action from the Agent selected by Supervisor."""
+        """执行 Supervisor 选中 Agent 对应的受保护动作。"""
 
         if not self.is_confirmation_target(agent_role):
             return True
@@ -202,7 +201,7 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
         decision = self.workflow.safety_guard.action(
             message=" ".join(
                 [
-                    self.state.get("user_input", ""),
+                    self.workflow._safety_message(self.state),
                     str(request.get("summary", "")),
                 ]
             ),
@@ -241,9 +240,24 @@ class SupervisorAgentRuntime(RuntimeAgentContext):
     def set_final_answer(self, text: str) -> None:
         self.state["final_answer"] = text
 
+    def set_triage_state(self, triage_state: dict[str, Any]) -> None:
+        self.state["triage_state"] = dict(triage_state)
+
+    def generate_triage_clarification(
+        self,
+        *,
+        missing_slot: str,
+        triage_state: dict[str, Any],
+    ) -> str:
+        return self.workflow.generate_triage_clarification(
+            self.state,
+            missing_slot=missing_slot,
+            triage_state=triage_state,
+        )
+
 
 class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
-    """Execute real business Agents through the bounded Supervisor."""
+    """通过有界 Supervisor 执行真实业务领域 Agent。"""
 
     def __init__(
         self,
@@ -342,30 +356,30 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
         *,
         is_confirmation_run: bool,
     ) -> OrchestrationRunResult:
-        # The public business domain is intentionally broader than the
-        # evaluation intent (for example, ``preconsultation`` can contain a
-        # safety-only request).  Integration fixtures may provide a reviewed
-        # intent hint; ordinary API calls do not, so they keep the existing
-        # business-domain fallback.
-        evaluation_intent = state.get("input_payload", {}).get("evaluation_intent")
-        if evaluation_intent not in {
-            "preconsultation",
-            "safety_check",
-            "health_record",
-            "refill",
-            "reminder",
-            "pharmacy",
-            "chronic_care",
-        }:
-            evaluation_intent = state["business_domain"]
+        # business_domain 是服务端提供的唯一粗粒度路由提示。不能从请求体读取
+        # Gold 或评测标签，否则会把评测答案当作运行输入，导致意图、工具和最终
+        # 回答指标失真。
+        # 这是编排层的唯一输入。business_domain 是服务端给的粗粒度上下文；
+        # Router 仍以用户原话为主，避免前端字段直接替代意图识别。
         request = ComplexityRoutingRequest(
             task_id=state["task_id"],
             user_id=state["user_id"],
             member_id=state["member_id"],
             user_input=state["user_input"],
-            intent=evaluation_intent,
+            intent=state["business_domain"],
         )
         preview_route = self.supervisor_template.router.route(request)
+        if (
+            preview_route.route_mode == "complex_cross_domain"
+            and "TriageAgent" in preview_route.target_roles
+        ):
+            payload = dict(state.get("input_payload", {}))
+            payload.setdefault("triage_mode", "symptom_assessment")
+            if not payload.get("chief_complaint") and not payload.get("symptoms"):
+                payload["chief_complaint"] = _triage_complaint(state["user_input"])
+            state["input_payload"] = payload
+        # 每次 run 新建 runtime 和三个领域 Agent，防止上一个成员的 Tool Trace、
+        # 草稿或临时结果被带到下一次执行。
         runtime = SupervisorAgentRuntime(
             self,
             state,
@@ -375,6 +389,9 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
             state["business_domain"], preview_route
         )
         supervisor = self._runtime_supervisor(runtime)
+        # 正式患者端目前故意使用 serial：运行时 Agent 共享同一份确认/Trace
+        # 收集器，医疗写入和确认也必须串行。通用 Supervisor 的只读并行能力
+        # 保留给隔离 runtime 后的后续实现与评测。
         result = supervisor.run(
             request,
             runtime_options=self.runtime_options.model_copy(
@@ -412,10 +429,16 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
             if isinstance(triage_state, dict):
                 state["triage_state"] = dict(triage_state)
             state["status"] = "needs_clarification"
-            state["final_answer"] = (
-                "请补充以下信息后再继续："
-                + "、".join(clarification.missing_information)
-            )
+            missing_slot = clarification.missing_information[0]
+            if not state.get("final_answer"):
+                state["final_answer"] = {
+                    "chief_complaint": "请描述最主要的不适或症状；系统只做症状整理和就医准备，不作诊断。",
+                    "onset_time": "这些不适最早大约从什么时候开始？",
+                    "duration": "每次大约持续多久，是间歇出现还是一直存在？",
+                    "severity": "目前程度如何？可描述对活动的影响，或按 0～10 分表示。",
+                    "associated_symptoms": "是否还伴有其他不适？如果没有，请直接回答“没有”。",
+                    "report_text_or_image": "请上传需要解读的 PDF 或报告图片，收到文件后再开始解析。",
+                }.get(missing_slot, "请补充预问诊所需信息后再继续。")
             return
         if failed is not None or not result.completed:
             state["status"] = "failed"
@@ -494,7 +517,7 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
             return resumed
 
         decision = self.safety_guard.request(
-            message=resumed.get("user_input", ""),
+            message=self._safety_message(resumed),
             member_id=resumed["member_id"],
         )
         self._record_safety_decision(resumed, decision)
@@ -518,12 +541,16 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
         user_input: str,
         input_payload: dict[str, Any],
     ) -> ProductWorkflowState:
-        """Create a fresh Triage run from checkpointed slots, not scratchpad."""
+        """基于 Checkpoint 中的槽位创建新的 Triage 运行，不复用 scratchpad。"""
 
         resumed = cast(ProductWorkflowState, dict(state))
+        original_user_input = str(
+            resumed.get("user_input") or resumed.get("user_goal") or user_input
+        )
         resumed["run_id"] = run_id
-        resumed["user_input"] = user_input
-        resumed["user_goal"] = user_input
+        resumed["user_input"] = original_user_input
+        resumed["user_goal"] = original_user_input
+        resumed["clarification_input"] = user_input
         resumed["input_payload"] = dict(input_payload)
         resumed["human_confirmation_granted"] = False
         resumed["status"] = "running"
@@ -549,6 +576,23 @@ class SupervisorBusinessWorkflow(FamilyHealthProductWorkflow):
             self._safety_review(resumed)
         self._finalize(resumed)
         return resumed
+
+
+_TRIAGE_CLAUSE_SIGNALS = (
+    "症状", "不适", "咳嗽", "咳痰", "喘息", "气短", "胸痛", "头晕", "发热",
+    "发烧", "头痛", "腹痛", "腹泻", "呕吐", "恶心", "心悸", "乏力",
+)
+
+
+def _triage_complaint(user_input: str) -> str:
+    """保留带有症状信息的语句，作为结构化主诉。"""
+
+    clauses = [item.strip() for item in re.split(r"[，。；;,.]", user_input) if item.strip()]
+    symptom_clauses = [
+        clause for clause in clauses if any(signal in clause for signal in _TRIAGE_CLAUSE_SIGNALS)
+    ]
+    normalized = [re.sub(r"^(?:而且|同时|另外|并且)", "", clause).strip() for clause in symptom_clauses]
+    return "；".join(item for item in normalized if item) or user_input.strip()
 
 
 __all__ = ["SupervisorAgentRuntime", "SupervisorBusinessWorkflow"]

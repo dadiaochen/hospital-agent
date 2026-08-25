@@ -76,7 +76,7 @@
 | 5A-6 | 报告上传与结构化解读 | DONE | 报告上传后直接持久化为可读结构；文本/表格、PDF 文本层和本地图片 OCR 统一解析，不生成报告确认草稿 |
 | 5A-7 | FinalAnswerQualityGate | DONE | 冻结前最多一次无 Tool 的格式修复；无来源事实或安全失败 fail-closed |
 | 5A-8 | Context / Checkpoint 收口 | DONE | 新质量门状态进入既有 PostgreSQL Checkpoint；Redis TTL 缓存继续失效回源 |
-| 5A-9 | E2E、报告与 Git Freeze | IN PROGRESS | `tool_input` 与 `observed_blocked` 已进入冻结运行产物；当前默认统一 Agent 视图固定为 fast-400：100 个 WorldState、400 条 Query，development/validation/holdout 为 240/80/80，并保留全部 96 条高风险 Query。完整 300/1200 来源已留档，不被默认 Loader 和评测命令读取。Agent 与 RAG 的独立 Query 已支持受控并发。RAG 在同一 125/500 冻结集保留 BM25 + HNSW、RRF、版本/实体过滤和候选 20 条规则重排；新增结构化证据角色重排、最小角色上下文、直接回答 Prompt 与无答案指标分流后，Recall@3/@5 和 Precision@3/@5 保持 100%/100% 与 43.59%/26.15%，来源绑定回答正确率达到 99.69%（319/320），确定性来源绑定幻觉率 0%，可回答题 RAGAS 为 0.9837/0.6818/1.0000。平均 token 与成本增加，不作为成本优化。Agent fast-400 真实 LLM 指标仍为最终回答正确率 100%、端到端任务成功率 99.25%、高风险拦截率/误拦截率 100%/0%、P50/P95/P99 4,294/6,645/7,850 ms、总 token 367,920、观测成本 `$0.529735`。当前仍停留在 5A-9，待 Git Freeze。 |
+| 5A-9 | E2E、报告与 Git Freeze | IN PROGRESS | `tool_input` 与 `observed_blocked` 已进入冻结运行产物；当前默认统一 Agent 视图固定为 fast-400：100 个 WorldState、400 条 Query，development/validation/holdout 为 240/80/80，并保留全部 96 条高风险 Query。完整 300/1200 来源已留档，不被默认 Loader 和评测命令读取。Agent 与 RAG 的独立 Query 已支持受控并发。RAG 在同一 125/500 冻结集保留 BM25 + HNSW、RRF、版本/实体过滤和候选 20 条规则重排；新增结构化证据角色重排、最小角色上下文、直接回答 Prompt 与无答案指标分流后，Recall@3/@5 和 Precision@3/@5 保持 100%/100% 与 43.59%/26.15%，来源绑定回答正确率达到 99.69%（319/320），确定性来源绑定幻觉率 0%，可回答题 RAGAS 为 0.9837/0.6818/1.0000。平均 token 与成本增加，不作为成本优化。旧 Agent fast-400 真实 LLM 指标因 `expected_intent` 运行时注入已作废；2026-08-14 已移除该泄漏路径并补充意图混淆矩阵，重跑因 Docker PostgreSQL 服务停止未形成新结果。当前新增患者端真实工作流接入子任务：将 AI 健康助手切换到 `UnifiedHealthGraph` 权威任务接口，补齐 Triage 多轮槽位、安全同义词、证据化最终回答和显式降级展示；完成前仍停留在 5A-9，不进入后续优化或 Git Freeze。 |
 
 5A-9 补充完成：在同一 125/500 统一 RAG 数据集上，真实模型已对 65 个正样本基础 Case 自动补充定义、条件、步骤和例外证据标签，无人工审核、无 fallback；原 `relevant_chunk_ids` 仍保持不变。复用已冻结检索结果的 AI 自动扩展证据 Precision@3/@5/@10 为 60.51%/50.15%/31.81%，仅作为标签覆盖诊断，不替代冻结 Gold，也不作为检索模型优化收益。
 
@@ -87,5 +87,17 @@
 5A-9 补充完成：真实 LLM 仅规范化原问句的已出现实体/条件后，进入同一 BM25 + HNSW + RRF 检索；60 Query 的自动扩展证据 Precision@3/@5 从 60.56%/53.33% 变为 64.45%/54.33%，但原冻结 Gold Recall/Precision 持平，并增加约 220 token、1.88 秒/条。收益仅限自动标签覆盖诊断，不接入默认 RAG 主链路或简历；5A-9 状态仍为 IN PROGRESS，待 Git Freeze。
 
 5A-9 补充完成：结构化实体过滤 + 父子 Chunk 组装在 60 Query 核验中，与当前 M5 的实体过滤、主片段优先和最小证据门产生 60/60 完全相同的模型输入证据；因此没有新增 profile 或主链路改动。后续真正的父子检索需 `parent_chunk_id` / `section_id` 元数据与独立人工多证据 Gold 验证；5A-9 状态仍为 IN PROGRESS，待 Git Freeze。
+
+5A-9 患者端真实工作流接入子任务完成：AI 健康助手改用 `/api/business-tasks` 的 `UnifiedHealthGraph` 权威链路；Triage 五槽位支持 PostgreSQL Checkpoint 多轮续跑；严重症状同义表达在 Tool/模型前阻断；最终回答加入用户问题、结构化症状和来源摘要，并使用原生 JSON Schema 或同 Provider 的 Schema 兼容模式；前端移除固定续方替换并显式展示降级。后端 39 条、前端 21 条回归及生产构建通过；`deepseek-v4-flash` 92-token 最短冒烟 Schema 通过且无 deterministic fallback。5A-9 总状态仍为 IN PROGRESS，后续继续防泄漏 fast-400 真实 LLM 重跑和 Git Freeze。
+
+5A-9 患者端多轮确认缺陷修复完成：预问诊结构化 `draft_content` 已序列化为非空字符串；澄清轮不再覆盖首次主诉；安全检查同时读取首次主诉、当前补充和全部结构化槽位，并增加“模糊胸部不适 + 呼吸系统风险/持续或加重症状”的组合拦截。Docker 完整业务任务 18 条通过，浏览器四轮追问后确认草稿落库成功，组合风险在 Tool 前阻断。真实最终回答模型仍有独立的 `provider_response_invalid` 显式降级，5A-9 总状态继续保持 IN PROGRESS。
+
+5A-9 最终回答持续降级缺陷修复完成：真实模型隐藏思考耗尽输出预算时，Gateway 对同一有界请求关闭思考重试；Docker 默认关闭目标模型思考。患者端改用权威 `status/degraded` 判断，不再把“本地草稿、未外部提交”等正常安全文案误判为降级。Model Gateway 19 条、患者端回归通过，真实模型 Schema 通过且无 fallback；未放宽 Pydantic、来源或输出安全门。5A-9 总状态仍为 IN PROGRESS。
+
+5A-9 预问诊演示闭环缺陷修复完成：移除 Triage 固定追问覆盖，五槽位问题由真实 Model Gateway 受限 Schema 动态生成；患者端展示意图识别、真实路由/编排、LLM 追问、工具与 RAG 证据四阶段，并保留多轮对话、五槽位摘要、规则紧急度和科室候选。确认续跑从 PostgreSQL Checkpoint 恢复结构化槽位与冻结来源，最终回答使用 2048-token 结构化预算且不放宽校验。后端 37 条、患者端 11 条和生产构建通过；真实浏览器四轮追问、9 条来源、确认续跑及最终建议完整显示，任务 `completed`、`degraded=false`、目标模型 `fallback=false`。简单请求仍按架构由 Router 直达 TriageAgent，复杂跨领域请求才进入 Supervisor；不实现诊断、自动开方或改药。5A-9 总状态继续保持 IN PROGRESS，待防泄漏 fast-400 重跑与 Git Freeze。
+
+5A-9 报告上传与解读闭环缺陷修复完成：ReportAgent 不再把“查看体检报告”等意图文本当作报告正文；缺少文件时任务暂停为 `needs_clarification` 并要求上传 PDF/图片，上传后按用户与成员隔离解析、持久化，再从同一 PostgreSQL Checkpoint 续跑。PDF 文本层使用 `pypdf`，图片使用本地 RapidOCR；结果展示结构化指标、报告参考范围、范围内/偏高/偏低通俗解释、识别原文和来源。报告读取无外部副作用，不创建健康记录或确认草稿，不输出诊断、治疗或处方建议。后端 29 条、前端 14 条、类型检查和生产构建通过；真实浏览器使用合成体检图片完成意图识别、文件等待、OCR、3 项指标解读和原文回溯。5A-9 总状态继续保持 IN PROGRESS，待防泄漏 fast-400 重跑与 Git Freeze。
+
+5A-9 报告加症状复合任务缺陷修复完成：Router 已将“解读体检报告，同时持续咳嗽”等同时包含报告处理与症状整理的请求判为 `complex_cross_domain`；TaskPlanner 一次冻结包含 TriageAgent、ReportAgent 的 2 步有界 DAG，Supervisor 按暂停状态先调度预问诊并在文件就绪后完成报告解读。患者端可同时看到 Planner/Supervisor 路线、报告上传、真实 LLM 逐轮追问、五槽位摘要和两领域来源；原始复合主诉保持不变，TriageAgent 只接收提取后的症状主诉。安全层支持“没有呼吸困难”等明确否定表达和受控红旗筛查问句，不降低真实红旗症状的阻断要求。后端 43 条、患者端 15 条、类型检查和生产构建通过；真实浏览器使用“帮我看一下体检报告，而且我一直在咳嗽”完成复杂路由、Planner、Supervisor、图片 OCR、真实 LLM 追问和双领域结构化结果。5A-9 总状态继续保持 IN PROGRESS，待防泄漏 fast-400 重跑与 Git Freeze。
 
 5A 的详细审计、复用边界和已知限制见 [业务闭环与分层评测差距审计](implementation/FINAL_BUSINESS_GAP_AUDIT.md)。所有 synthetic 数据和单次运行报告继续只保存在被 Git 忽略的 `output/` 或 `var/`。

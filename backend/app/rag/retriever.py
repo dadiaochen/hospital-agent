@@ -46,7 +46,7 @@ class KnowledgeRecord:
 
 @dataclass(frozen=True)
 class Bm25CorpusIndex:
-    """Immutable BM25 statistics for one authoritative knowledge snapshot."""
+    """某个权威知识快照对应的不可变 BM25 统计信息。"""
 
     records: tuple[KnowledgeRecord, ...]
     term_counts: tuple[Counter[str], ...]
@@ -121,8 +121,8 @@ class Bm25CorpusIndex:
                 )
                 score += idf * frequency * (BM25_K1 + 1) / denominator
                 if term in _extract_explicit_identifiers(record.chunk_content):
-                    # Curated document metadata is shared by child chunks; an
-                    # identifier in the child body is stronger direct evidence.
+                    # 文档元数据会被所有子 chunk 共享；标识符直接出现在子正文中时，
+                    # 它比共享元数据更能证明当前 chunk 与问题直接相关。
                     score += idf * 2.0
             if score > 0:
                 raw_scored.append((record, score))
@@ -138,13 +138,13 @@ class Bm25CorpusIndex:
 @runtime_checkable
 class Retriever(Protocol):
     def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
-        """Return frozen source pointers and ranked evidence for one query."""
+        """为一次查询返回冻结的来源指针和排序后的证据。"""
 
 
 @runtime_checkable
 class VectorSearchBackend(Protocol):
     def search(self, request: RetrievalRequest) -> Sequence[VectorMatch]:
-        """Return source pointers only; database content remains authoritative."""
+        """只返回来源指针；文档内容始终以数据库为权威来源。"""
 
 
 class SQLAlchemyKnowledgeStore:
@@ -230,11 +230,11 @@ class SQLAlchemyKnowledgeStore:
 
 
 class KeywordRetriever:
-    """Authoritative lexical retrieval over the current knowledge snapshot.
+    """在当前知识快照上执行以权威数据为准的关键词检索。
 
-    ``legacy`` is retained only so an existing frozen benchmark can be replayed
-    exactly. New runtime callers use BM25 by default; its scores are fused with
-    vector ranks by :class:`HybridRetriever`, never compared to vector scores.
+    ``legacy`` 仅保留给既有冻结 benchmark 的精确重放。新的运行时调用默认使用
+    BM25；它的分数由 :class:`HybridRetriever` 与向量排序融合，不会直接和向量
+    分数比较。
     """
 
     def __init__(
@@ -253,9 +253,8 @@ class KeywordRetriever:
     def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
         records = self._store.list_records()
         explicit_identifiers = _extract_explicit_identifiers(request.query)
-        # A query asking for a specific rule/medicine code must not fall back
-        # to semantically similar but differently identified content. This is
-        # especially important for versioned policy and medication documents.
+        # 查询指定规则/药品编码时，不能降级到“语义相近但标识不同”的内容；版本化
+        # 流程规则和药品资料尤其需要这一保护。
         if explicit_identifiers:
             records = [
                 record
@@ -333,6 +332,8 @@ class HybridRetriever:
         self._document_head_enabled = document_head_enabled
 
     def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
+        # 两路检索各自只提供“候选来源和排序”，不直接相信向量库里的正文。
+        # 后面会回到 PostgreSQL 读取权威文档，并校验版本，防止旧索引内容进入回答。
         candidate_request = request
         if self._candidate_limit is not None:
             candidate_request = request.model_copy(
@@ -355,7 +356,7 @@ class HybridRetriever:
         try:
             raw_matches = self._vector_backend.search(candidate_request)
             vector_matches = [VectorMatch.model_validate(item) for item in raw_matches]
-        except Exception as exc:  # A vector outage must not disable keyword retrieval.
+        except Exception as exc:
             return _limit_result(
                 _with_fallback(
                     keyword_result,
@@ -405,6 +406,7 @@ class HybridRetriever:
                 sources=sources,
             )
 
+        # RRF 只合并名次，不直接比较 BM25 分数和向量相似度这两种不同量纲的分数。
         merged = _merge_sources(keyword_result.sources, vector_sources)
         sources = _postprocess_sources(
             request.query,
@@ -541,11 +543,10 @@ def _bm25_scored_records(
     query: str,
     records: Sequence[KnowledgeRecord],
 ) -> list[tuple[KnowledgeRecord, float]]:
-    """Return BM25 lexical candidates without leaking raw scores into RRF.
+    """返回 BM25 关键词候选，避免把原始分数直接泄漏给 RRF。
 
-    The corpus is deliberately small enough for an in-memory document-frequency
-    pass. PostgreSQL remains authoritative for document content; this is only
-    an in-run ranking calculation over records already read by the retriever.
+    当前语料规模适合在内存中计算文档频率。PostgreSQL 仍是文档内容的权威来源；
+    这里仅对检索器已读取的记录进行本次运行内的排序计算。
     """
 
     return Bm25CorpusIndex.build(records).score(query, records)
@@ -562,8 +563,7 @@ def _bm25_tokens(value: str) -> tuple[str, ...]:
 
 
 def _record_search_text(record: KnowledgeRecord) -> str:
-    # Give curated metadata a modest lexical weight without broadcasting a
-    # whole document into every child chunk's score.
+    # 给人工维护的元数据少量关键词权重，但不能把整份文档广播进每个子 chunk 的分数。
     return " ".join(
         (
             record.title,
@@ -685,6 +685,8 @@ def _merge_sources(
     keyword_sources: Sequence[RetrievedChunk],
     vector_sources: Sequence[RetrievedChunk],
 ) -> list[RetrievedChunk]:
+    # 倒数排名融合：某来源只要在关键词或向量任一路排得靠前，就能获得
+    # 稳定加分；它比直接相加两种原始分数更容易解释和复现。
     by_chunk: dict[str, dict[str, RetrievedChunk]] = {}
     for source in keyword_sources:
         by_chunk.setdefault(source.chunk_id, {})["keyword"] = source
@@ -774,14 +776,12 @@ def _promote_document_head_sources(
     query: str,
     sources: Sequence[RetrievedChunk],
 ) -> list[RetrievedChunk]:
-    """Prefer a document's canonical head evidence for exact-entity queries.
+    """在精确实体查询中，优先使用文档稳定的首段证据。
 
-    The parser's current flat chunk schema keeps a document heading as its
-    lowest-index chunk. When an exact identifier resolves to one document,
-    that heading is the stable parent-level evidence; a multi-evidence query
-    also keeps its immediate successor. This removes repeated same-document
-    child fragments from the front of the answer context without encoding any
-    benchmark Gold chunk id or domain-specific rule.
+    当前解析器的扁平 chunk 结构把文档标题放在最小索引的 chunk。当精确标识符只命中
+    一份文档时，该标题就是稳定的父级证据；需要多条证据的问题还会保留紧随其后的
+    chunk。这样可从回答上下文前部移除同文档的重复子片段，又不硬编码任何
+    benchmark Gold chunk id 或领域规则。
     """
 
     if not _extract_explicit_identifiers(query) or not sources:
@@ -836,7 +836,7 @@ def _promote_document_head_sources(
 
 
 def _query_evidence_roles(query: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Map explicit query facets to transparent section-level evidence roles."""
+    """把显式查询维度映射为可解释的章节级证据角色。"""
 
     normalized = _normalize(query)
     roles: list[tuple[str, tuple[str, ...]]] = []
@@ -861,13 +861,11 @@ def _filter_irrelevant_sources(
     query: str,
     sources: Sequence[RetrievedChunk],
 ) -> list[RetrievedChunk]:
-    """Fail closed for explicit entity queries and trim zero-overlap noise.
+    """对显式实体查询采取失败即收紧策略，并剔除零重叠噪声。
 
-    Vector search remains useful for natural-language recall. Once a query
-    contains an explicit rule/medicine identifier, however, an answer context
-    containing another entity is never useful evidence. For ordinary text
-    queries the filter stays deliberately conservative and keeps any source
-    returned by both retrieval routes.
+    向量检索仍适合召回自然语言表述；但当查询包含明确规则或药品标识符时，包含其他
+    实体的上下文绝不能作为有效证据。普通文本查询则保持保守，只要来源被两条检索
+    路径之一召回，就尽量保留。
     """
 
     identifiers = _extract_explicit_identifiers(query)
@@ -889,7 +887,10 @@ def select_minimal_evidence_sources(
     *,
     max_sources: int = 3,
 ) -> list[RetrievedChunk]:
-    """Fail closed to the smallest entity-matched answer evidence set."""
+    """以失败即收紧的方式，选择最小的实体匹配回答证据集合。"""
+
+    # 最终答案不需要把所有候选 chunk 都塞进 Prompt。这里选择覆盖当前问题的最小
+    # 证据集合；若没有足够覆盖，宁可返回空来源并让上层拒绝事实性硬答。
 
     if max_sources < 1:
         raise ValueError("max_sources must be at least 1")
@@ -944,13 +945,12 @@ def select_minimal_evidence_sources(
                 selected.append(source)
         if len(selected) == len(evidence_roles):
             return selected[:max_sources]
-        # Preserve the generic multi-evidence fallback for documents that do
-        # not expose section-role metadata. Dataset validation separately
-        # prevents structured benchmark Gold from relying on this fallback.
+        # 没有章节角色元数据的文档仍保留通用多证据回退；数据集校验会另外防止
+        # 结构化 benchmark Gold 依赖这条回退路径。
         evidence_limit = min(max_sources, 2)
         return candidates[:evidence_limit]
 
-    # Other explicit multi-evidence questions keep two direct sources.
+    # 其他明确需要多项证据的问题保留两条直接来源。
     needs_multiple_sources = any(
         marker in normalized_query
         for marker in ("综合", "步骤和例外", "分别", "同时")
@@ -963,10 +963,10 @@ def _dedupe_sources(
     query: str,
     sources: Sequence[RetrievedChunk],
 ) -> list[RetrievedChunk]:
-    """Remove only exact or very-high-overlap same-document evidence.
+    """只移除同一文档中完全重复或高度重叠的证据。
 
-    The threshold is deliberately conservative.  Adjacent chunks that cover
-    different query terms remain available for multi-chunk questions.
+    阈值刻意设置得保守：即使相邻 chunk 来自同一文档，只要覆盖不同查询词，仍可为
+    多片段问题保留。
     """
 
     kept: list[RetrievedChunk] = []
@@ -1012,9 +1012,8 @@ def _rerank_sources(
             for _, role_markers in evidence_roles
         )
         normalized_rrf = (source.rrf_score - minimum) / spread if spread else 1.0
-        # Exact entity matches take precedence over generic same-domain text;
-        # after that, prefer agreement between BM25 and vector retrieval, then
-        # preserve the transparent RRF ordering and token coverage.
+        # 精确实体匹配优先于泛化的同领域文本；之后优先选择 BM25 与向量检索一致的
+        # 来源，再保留可解释的 RRF 顺序和关键词覆盖度。
         section_priority = 1.0 / (1.0 + source.chunk_index)
         rerank_score = (
             2.50 * float(entity_hit)

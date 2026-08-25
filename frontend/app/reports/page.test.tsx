@@ -45,21 +45,22 @@ describe("ReportsPage", () => {
     expect(screen.queryByText("member-father")).toBeNull();
   });
 
-  it("shows a selected PDF as a pending local report", async () => {
+  it("uploads a selected PDF and shows the parsed report", async () => {
     stubFamilyMembers([members[0]]);
 
     renderPage();
 
     await screen.findByText("暂无报告");
-    const file = new File(["report"], "年度检查报告.pdf", {
-      type: "application/pdf",
-    });
+    const file = reportFile("report", "年度检查报告.pdf", "application/pdf");
 
     await userEvent.upload(screen.getByLabelText("选择报告文件"), file);
 
     expect((await screen.findAllByText("年度检查报告.pdf")).length).toBeGreaterThan(0);
-    expect(screen.getAllByText("待处理").length).toBeGreaterThan(0);
-    expect(screen.getByText("文件目前仅保留在本页，尚未上传或解析。")).toBeTruthy();
+    expect(await screen.findByText("可查看")).toBeTruthy();
+    expect(screen.queryByText("解析中")).toBeNull();
+    expect(screen.getByRole("link", { name: "查看报告" }).getAttribute("href")).toBe(
+      "/reports/uploaded-member-father",
+    );
   });
 
   it("shows a ready report from the report detail contract", async () => {
@@ -97,7 +98,7 @@ describe("ReportsPage", () => {
     await screen.findByText("暂无报告");
     await userEvent.upload(
       screen.getByLabelText("选择报告文件"),
-      new File(["father"], "父亲检查报告.pdf", { type: "application/pdf" }),
+      reportFile("father", "父亲检查报告.pdf", "application/pdf"),
     );
     expect((await screen.findAllByText("父亲检查报告.pdf")).length).toBeGreaterThan(0);
 
@@ -111,7 +112,7 @@ describe("ReportsPage", () => {
 
     await userEvent.upload(
       screen.getByLabelText("选择报告文件"),
-      new File(["mother"], "母亲检查报告.png", { type: "image/png" }),
+      reportFile("mother", "母亲检查报告.png", "image/png"),
     );
     expect((await screen.findAllByText("母亲检查报告.png")).length).toBeGreaterThan(0);
     expect(screen.queryByText("父亲检查报告.pdf")).toBeNull();
@@ -127,21 +128,56 @@ function renderPage() {
   );
 }
 
-function stubFamilyMembers(items: typeof members, reports: Record<string, unknown[]> = {}) {
+function stubFamilyMembers(items: typeof members, initialReports: Record<string, unknown[]> = {}) {
+  const reports = Object.fromEntries(
+    Object.entries(initialReports).map(([memberId, memberReports]) => [
+      memberId,
+      [...memberReports],
+    ]),
+  );
   vi.stubGlobal(
     "fetch",
-    vi.fn((input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = requestUrl(input);
       if (url.endsWith("/api/family-members")) {
-        return Promise.resolve(jsonResponse({ items }));
+        return jsonResponse({ items });
       }
       if (url.includes("/api/family-members/") && url.endsWith("/reports")) {
         const memberId = url.split("/api/family-members/")[1].split("/")[0];
-        return Promise.resolve(jsonResponse({ items: reports[memberId] ?? [] }));
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as {
+            title: string;
+            document_type: string;
+            input_type: string;
+          };
+          const report = {
+            id: `uploaded-${memberId}`,
+            member_id: memberId,
+            title: body.title,
+            document_type: body.document_type,
+            status: "ready",
+            reported_at: null,
+            updated_at: "2026-08-25T08:00:00Z",
+            document_version: "1.0",
+            source_name: body.title,
+            metric_count: 1,
+          };
+          reports[memberId] = [report];
+          return jsonResponse({ report, metric_count: 1 }, 201);
+        }
+        return jsonResponse({ items: reports[memberId] ?? [] });
       }
       throw new Error(`unexpected request: ${url}`);
     }),
   );
+}
+
+function reportFile(content: string, name: string, type: string): File {
+  const file = new File([content], name, { type });
+  Object.defineProperty(file, "arrayBuffer", {
+    value: async () => new TextEncoder().encode(content).buffer,
+  });
+  return file;
 }
 
 function requestUrl(input: RequestInfo | URL): string {

@@ -113,17 +113,70 @@ class OpenAICompatibleModelProvider:
             "messages": [message.model_dump() for message in request.messages],
             "temperature": request.temperature,
             "max_tokens": request.max_output_tokens,
-            "response_format": {"type": "json_object"},
+            "response_format": (
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": request.response_schema_name,
+                        "strict": True,
+                        "schema": request.response_schema,
+                    },
+                }
+                if request.response_schema is not None
+                and request.response_schema_name is not None
+                else {"type": "json_object"}
+            ),
         }
         if self._thinking_mode != "default":
             request_payload["thinking"] = {"type": self._thinking_mode}
+        effective_payload = request_payload
         try:
             response = self._client.post(
                 f"{self._api_base}/chat/completions",
                 headers={"Authorization": f"Bearer {self._api_key}"},
                 json=request_payload,
             )
+            if (
+                response.status_code in {400, 422}
+                and request.response_schema is not None
+                and request.response_schema_name is not None
+            ):
+                compatibility_payload = dict(request_payload)
+                compatibility_payload["response_format"] = {"type": "json_object"}
+                compatibility_payload["messages"] = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Return exactly one JSON object that validates against "
+                            f"this JSON Schema: {json.dumps(request.response_schema, ensure_ascii=False)}"
+                        ),
+                    },
+                    *request_payload["messages"],
+                ]
+                effective_payload = compatibility_payload
+                response = self._client.post(
+                    f"{self._api_base}/chat/completions",
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    json=compatibility_payload,
+                )
             response.raise_for_status()
+
+            # Some reasoning models return HTTP 200 with an empty final
+            # content field after spending the output budget entirely in
+            # reasoning_content. Retry once with thinking disabled; the final
+            # payload still has to pass Pydantic and output safety below.
+            if (
+                self._thinking_mode != "disabled"
+                and _has_reasoning_without_final_content(response)
+            ):
+                no_thinking_payload = dict(effective_payload)
+                no_thinking_payload["thinking"] = {"type": "disabled"}
+                response = self._client.post(
+                    f"{self._api_base}/chat/completions",
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    json=no_thinking_payload,
+                )
+                response.raise_for_status()
         except httpx.TimeoutException as exc:
             raise ModelProviderTimeout() from exc
         except httpx.HTTPError as exc:
@@ -183,9 +236,15 @@ class ModelGateway:
         request: ModelCallRequest,
         response_model: type[OutputT],
     ) -> ModelCallResult[OutputT]:
+        structured_request = request.model_copy(
+            update={
+                "response_schema_name": response_model.__name__,
+                "response_schema": response_model.model_json_schema(),
+            }
+        )
         output, primary_attempt = self._attempt(
             self._primary_provider,
-            request,
+            structured_request,
             response_model,
         )
         attempts = [primary_attempt]
@@ -197,7 +256,7 @@ class ModelGateway:
             fallback_reason = primary_attempt.error_type
             output, fallback_attempt = self._attempt(
                 self._fallback_provider,
-                request,
+                structured_request,
                 response_model,
             )
             attempts.append(fallback_attempt)
@@ -386,6 +445,23 @@ def _optional_token_count(usage: Any, key: str) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+def _has_reasoning_without_final_content(response: httpx.Response) -> bool:
+    try:
+        payload = response.json()
+        message = payload["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    if not isinstance(message, Mapping):
+        return False
+    content = message.get("content")
+    reasoning = message.get("reasoning_content")
+    return (
+        (not isinstance(content, str) or not content.strip())
+        and isinstance(reasoning, str)
+        and bool(reasoning.strip())
+    )
 
 
 def _aggregate_token_usage(

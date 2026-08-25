@@ -115,3 +115,46 @@ git show <commit>:docs/<旧文件名>
 ```
 
 不要为了恢复文档执行 `git reset --hard`。当前工作区存在其他改动时，应从指定提交只读取文件内容，再决定是否单独恢复。
+
+## 9. 2026-08-14：Agent fast-400 标签泄漏审计与重跑状态
+
+- 初始意图识别实现是确定性 `ComplexityRouter`：按用户原始文本匹配症状、用药、报告等领域信号，判断单领域直达或复杂跨域；它不是独立的 LLM 意图分类节点。当前 Router 的细粒度输出来自实际文本与领域路由结果，不能由评测 Gold 提供。
+- 审计发现旧 fast-400 适配器把 `expected_intent` 写入运行时 `input_payload`、Task/Run、RAG 投影，并在结束时覆盖 trace 的 intent；旧真实 LLM 报告的意图、工具、回答、任务成功和相关 token/延迟结论全部作废。
+- 修复内容：生产工作流不再读取 `evaluation_intent`；集成适配器只从 `user_input` 推断粗粒度业务域和动作字段；RAG 投影不再包含 Gold 意图；报告逐条保存期望/实际意图、期望/实际路由及混淆矩阵。
+- 回归测试：防泄漏与 Router/Graders/真实报告模型测试通过；无标签运行冒烟已暴露真实的细粒度意图差异，不能再把旧 100% 结果当作基线。
+- 防泄漏 fast-400 全量重跑曾因 `localhost:5432` PostgreSQL 连接超时失败；Docker Desktop 前台进程存在但 `com.docker.service` 仍为 `STOPPED`。恢复 Docker PostgreSQL 后，重新执行统一命令并以新 JSON/Markdown 报告为唯一基线。
+
+## 10. 2026-08-21：患者端真实工作流接入
+
+- 原因：AI 健康助手仍调用旧 `LangGraphAgentWorkflow`，未识别的症状默认进入续方；前端又按 intent 把内部英文结果替换成固定续方话术。
+- 修复：患者端改用 `/api/business-tasks` 的 `UnifiedHealthGraph`；Triage 扩展为主诉、起病、持续时间、严重程度和伴随症状，并复用 PostgreSQL Checkpoint 多轮续跑；补充胸口压迫、发紧、心口堵和喘不过来等安全表达。
+- 回答：真实模型输入增加用户问题、结构化症状、最小来源摘要和冻结 Claim；OpenAI-compatible 调用先尝试原生目标 Pydantic JSON Schema，不支持时在同一 Provider 内回退到 `json_object + 完整 Schema 指令`，仍经本地 Pydantic/安全硬校验。页面移除固定 intent 替换，降级时显示明确失败。
+- 验证：后端相关回归 39 条、前端页面/API 回归 21 条、TypeScript 类型检查与 Next.js 生产构建通过；截图原句验证为工具调用前 `blocked`。`deepseek-v4-flash` 最短真实冒烟使用 92 token（输入 86、输出 6），Schema 通过且未触发 deterministic fallback。
+- 部署联调：重建镜像时新版 OpenCV 在 `python:3.11-slim` 缺少 `libxcb.so.1`，Dockerfile 已补充 OCR 启动所需的最小 `libgl1/libglib2.0-0/libxcb1` 运行库，不改变 RapidOCR CPU 方案；随后 backend/frontend 新镜像均成功启动并通过健康检查。浏览器以合成问题“测试用户最近轻微头晕”验证首轮返回起病时间追问，补充“今天上午开始”后从 PostgreSQL Checkpoint 续跑并返回持续时间追问，未再出现固定续方文案或统一确认卡片。
+
+## 11. 2026-08-21：患者端多轮确认缺陷修复
+
+- 原因：澄清接口把最后一轮回答覆盖到任务主诉；Triage 把结构化对象直接写入只接受字符串的 `draft_content`，导致用户确认后报 `confirmation_execution_failed`；安全入口也没有稳定组合首次主诉与累计槽位。
+- 修复：任务主诉保持不可变，当前回答只进入本轮和目标槽位；预问诊结构使用中文 JSON 字符串进入确认工具；每轮安全输入组合首次主诉、当前补充和全部已确认槽位，并增加模糊胸部不适组合红旗。
+- 验证：Docker 中三条关键回归及完整业务任务 18 条均通过。浏览器以合成数据完成四轮追问、确认和本地草稿落库，任务标题保留首次主诉；“胸口不舒服 + 哮喘病史”状态为 `blocked`、工具调用为 0。真实最终回答模型另有一次 `provider_response_invalid` 并按设计显式降级，不影响本次草稿确认成功，留待下一项修复。
+
+## 12. 2026-08-25：空回答与预问诊演示闭环修复
+
+- 空回答原因一：目标模型 HTTP 200，但隐藏思考消耗完输出预算，`content` 为空；Docker 改为默认关闭思考，Gateway 对该特征做同请求一次关闭思考重试。原因二：前端文本正则把正常的“本地草稿、未外部提交”误判为内部失败；现以权威 `status/degraded` 为准。
+- 固定追问原因：Triage 使用问题字典，Supervisor 暂停分支又覆盖领域 Agent 文本。现由真实 Model Gateway 生成受限 `TriageClarificationDraft`，服务端仍固定目标槽位和安全边界。
+- 展示补齐：患者端新增意图、编排、真实 LLM、工具/RAG 四阶段；保留四轮问答，展示 5/5 槽位、规则紧急度、科室候选和来源标题。简单任务如实显示 Router 直达，跨领域才显示 Supervisor。
+- 确认续跑缺陷：旧 continuation 投影丢失 Triage 和来源。现从 PostgreSQL Checkpoint 恢复结构化槽位与冻结来源；最终结构化回答预算提高到 2048 token，校验标准不变。
+- 验证：后端 37 条、患者端 11 条、类型检查和生产构建通过；合成 9 来源真实模型契约测试无 fallback；真实浏览器四轮预问诊确认完成后仍显示五槽位、RAG、科室与建议，数据库为 `completed/degraded=false/fallback=false`。测试只创建本地草稿，无医院、药店或通知外部动作。
+
+## 13. 2026-08-25：报告上传与解读闭环修复
+
+- 问题：报告意图文本被当作报告正文，ReportAgent 未检查文件便生成空健康记录草稿。
+- 修复：报告任务先进入文件门；无文件返回 `needs_clarification`，上传 PDF/图片后按成员隔离解析并从同一任务续跑。移除 ReportAgent 的确认草稿权限，增加报告参考范围比较、状态提示、原文和来源展示。
+- 验证：后端 29 条、前端 14 条、类型检查和生产构建通过；真实浏览器上传合成体检图片后，本地 OCR 识别 3 项指标并完整显示范围解释和原文，不产生确认草稿或外部动作。
+
+## 14. 2026-08-25：报告加症状复合任务修复
+
+- 问题：复合输入被压缩成单一报告意图，Router 直达 ReportAgent，持续咳嗽等症状没有进入预问诊。
+- 修复：同时命中报告与症状时改判复杂跨领域任务；Planner 冻结 TriageAgent、ReportAgent 两步 DAG，Supervisor 分阶段调度。复合主诉提取症状子句供 Triage 使用，前端同时显示报告上传和真实 LLM 追问，并合并两领域结构化结果。
+- 安全：增加否定症状识别和红旗筛查问句边界，保留真实红旗输入的入口阻断。
+- 验证：后端 43 条、患者端 15 条、类型检查和生产构建通过；真实浏览器完成复杂路由、Planner/Supervisor 展示、图片 OCR、逐轮预问诊和双领域来源回溯。

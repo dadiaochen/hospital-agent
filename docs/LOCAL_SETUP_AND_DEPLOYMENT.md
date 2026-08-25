@@ -120,7 +120,9 @@ docker compose ps
 | `backend` | FastAPI、业务 Service、Tool、RAG、Planner、Supervisor、Safety 和 Evaluator | `http://localhost:8000` |
 | `frontend` | Next.js 患者端页面 | `http://localhost:3000` |
 
-**Agent 不需要单独启动。** 本项目没有 `agent` 容器：Agent 工作流运行在 `backend` 进程内。患者端 `/agent` 页面仍通过兼容入口 `/api/agent-runs` 运行旧演示链；4B 新业务 API `/api/business-tasks` 已由 `BusinessTaskService + UnifiedHealthGraph` 接入 Router/Planner/Supervisor 边界，再由 ProductWorkflow 适配器完成业务工具、确认、安全和冻结。4D-B2.2 已在编排内核完成只读 DAG 并行，但 ProductWorkflow 的业务副作用仍串行。
+**Agent 不需要单独启动。** 本项目没有 `agent` 容器：Agent 工作流运行在 `backend` 进程内。患者端 `/agent` 页面调用 `/api/business-tasks`，由 `BusinessTaskService + UnifiedHealthGraph` 接入 Router、Planner、Supervisor、领域 Agent、工具、确认、安全和冻结产物。旧 `/api/agent-runs` 只保留历史兼容查询。编排内核具备只读 DAG 并行能力；患者端真实业务执行仍串行处理确认与写入。
+
+报告 PDF/图片会保存到宿主机 `E:\project_code\hospital\var\reports`，Docker 内对应 `/app/var/reports`。该目录被 Git 忽略，不能上传到 GitHub；上传请求会先返回“处理中”，后台解析完成后页面再显示结果。解析期间可以继续使用预问诊或其他独立业务接口。
 
 ### 0.3 怎么确认启动成功
 

@@ -1,15 +1,14 @@
-"""Tool-backed domain Agents used by the patient-facing Supervisor.
+"""患者端 Supervisor 实际执行的、由工具驱动的领域 Agent。
 
-The original ``domain_agents`` module intentionally contains side-effect-free
-deterministic Agents for harness tests.  This module is the runtime boundary:
-the same three roles are now executed by the Supervisor with a per-run context
-that owns a Tool Registry.  Agents never receive a database session and never
-call a provider directly; they request a named tool and return structured
-evidence to the Supervisor.
+原来的 ``domain_agents`` 模块保留无副作用的确定性 Agent，专门服务于
+Harness 测试。本模块才是运行边界：每次运行会创建三类新的领域 Agent，
+由持有 Tool Registry 的运行时上下文执行。Agent 不会拿到数据库 Session，
+也不会直接调用模型服务；它们只能请求具名工具，并把结构化证据交回 Supervisor。
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any, Protocol
 
@@ -20,7 +19,7 @@ from app.tools.tool_schemas import ToolResult
 
 
 class RuntimeAgentContext(Protocol):
-    """Small capability interface visible to a runtime domain Agent."""
+    """运行时领域 Agent 可以看到的最小能力接口。"""
 
     run_id: str
     task_id: str
@@ -67,15 +66,26 @@ class RuntimeAgentContext(Protocol):
 
     def set_final_answer(self, text: str) -> None: ...
 
+    def set_triage_state(self, triage_state: dict[str, Any]) -> None: ...
+
+    def generate_triage_clarification(
+        self,
+        *,
+        missing_slot: str,
+        triage_state: dict[str, Any],
+    ) -> str: ...
+
 
 class RuntimeDomainAgent(DomainAgent):
-    """Base class that adds real tool evidence to ``AgentTaskResult``."""
+    """为 ``AgentTaskResult`` 补充真实工具证据的领域 Agent 基类。"""
 
     def __init__(self, runtime: RuntimeAgentContext) -> None:
         self.runtime = runtime
         self._trace_start = 0
 
     def execute(self, agent_input: DomainAgentInput) -> AgentTaskResult:
+        # cursor 记录本角色开始前的 Trace 位置。执行结束后只截取本角色新增的
+        # Tool 调用和证据，避免把其他 Agent 的结果混入自己的结构化输出。
         self._trace_start = self.runtime.trace_cursor()
         return super().execute(agent_input)
 
@@ -126,6 +136,8 @@ class RuntimeDomainAgent(DomainAgent):
         tool_name: str,
         payload: dict[str, Any],
     ) -> ToolResult | AgentTaskResult:
+        # Agent 不持有 Session，也不能直接调 Provider。所有访问必须经过 runtime
+        # -> Tool Registry；allowed_tools 来自冻结 PlanStep，而不是 Agent 自己声明。
         result = self.runtime.call_tool(
             agent_role=self.role,
             tool_name=tool_name,
@@ -143,7 +155,7 @@ class RuntimeDomainAgent(DomainAgent):
 
 
 class RuntimeTriageAgent(RuntimeDomainAgent):
-    """Handle pre-consultation preparation and safety-oriented triage."""
+    """处理预问诊准备与面向安全的分诊信息整理。"""
 
     role = "TriageAgent"
     allowed_tools = (
@@ -156,26 +168,50 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
         "create_confirmation_draft",
     )
 
+    _SYMPTOM_SLOTS = (
+        "chief_complaint",
+        "onset_time",
+        "duration",
+        "severity",
+        "associated_symptoms",
+    )
+
     @staticmethod
     def _triage_state(payload: Mapping[str, Any]) -> dict[str, Any]:
         prior = payload.get("triage_state")
         state = dict(prior) if isinstance(prior, Mapping) else {}
         confirmed = state.get("confirmed_slots")
         confirmed_slots = dict(confirmed) if isinstance(confirmed, Mapping) else {}
-        symptoms = str(
+        chief_complaint = str(
             payload.get("symptoms")
             or payload.get("chief_complaint")
-            or confirmed_slots.get("symptoms")
+            or confirmed_slots.get("chief_complaint")
             or ""
         ).strip()
-        if symptoms:
-            confirmed_slots["symptoms"] = symptoms
-        missing_slots = [] if symptoms else ["symptoms"]
+        if chief_complaint:
+            confirmed_slots["chief_complaint"] = chief_complaint
+
+        symptom_assessment = payload.get("triage_mode") == "symptom_assessment"
+        required_slots = (
+            RuntimeTriageAgent._SYMPTOM_SLOTS
+            if symptom_assessment
+            else ("chief_complaint",)
+        )
+        for slot in required_slots:
+            value = str(payload.get(slot) or confirmed_slots.get(slot) or "").strip()
+            if value:
+                confirmed_slots[slot] = value
+        missing_slots = [slot for slot in required_slots if slot not in confirmed_slots]
         return {
             "confirmed_slots": confirmed_slots,
             "missing_slots": missing_slots,
             "clarification_turn": int(state.get("clarification_turn", 0))
             + (1 if missing_slots else 0),
+            "clarification_history": (
+                list(state.get("clarification_history", []))
+                if isinstance(state.get("clarification_history"), list)
+                else []
+            ),
         }
 
     def _execute(self, agent_input: DomainAgentInput) -> AgentTaskResult:
@@ -186,6 +222,12 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
                     facts={"workflow_action": "no_confirmation_action_for_role"},
                 )
             if self.runtime.execute_confirmed_action(self.role):
+                self.runtime.set_final_answer(
+                    "预问诊信息已完成结构化整理。当前规则检查未触发已配置的红旗信号，"
+                    "可优先由全科或综合门诊进一步评估；如症状持续或加重，应及时就医，"
+                    "情况明显恶化时请联系急救服务。"
+                    "以上仅用于就医准备，不是疾病诊断。"
+                )
                 return self._result(
                     agent_input,
                     facts={"workflow_action": "execute_confirmed_consultation"},
@@ -198,18 +240,33 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
             )
 
         triage_state = self._triage_state(self.runtime.input_payload)
+        self.runtime.set_triage_state(triage_state)
         if triage_state["missing_slots"]:
-            self.runtime.set_final_answer(
-                "请补充需要整理的症状或主要不适；系统只做症状整理和就医准备，不作诊断。"
+            next_slot = triage_state["missing_slots"][0]
+            question = self.runtime.generate_triage_clarification(
+                missing_slot=next_slot,
+                triage_state=triage_state,
             )
+            history = triage_state.get("clarification_history")
+            clarification_history = list(history) if isinstance(history, list) else []
+            clarification_history.append(
+                {
+                    "turn": triage_state["clarification_turn"],
+                    "slot": next_slot,
+                    "question": question,
+                    "generated_by": "model_gateway",
+                }
+            )
+            triage_state["clarification_history"] = clarification_history
+            self.runtime.set_final_answer(question)
             return self._result(
                 agent_input,
                 status="needs_clarification",
                 facts={
-                    "workflow_action": "request_triage_symptoms",
+                    "workflow_action": "request_triage_slots",
                     "triage_state": triage_state,
                 },
-                missing_information=("symptoms",),
+                missing_information=(next_slot,),
             )
 
         profile = self._call(
@@ -273,6 +330,14 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
         if isinstance(slots, AgentTaskResult):
             return slots
 
+        triage_state["assessment"] = {
+            "risk_level": "no_red_flag_detected",
+            "urgency": "非急诊信息整理；如症状加重或出现红旗表现，应立即转急诊或急救服务",
+            "department_candidates": department_data.get("candidates", []),
+            "diagnosis_provided": False,
+        }
+        self.runtime.set_triage_state(triage_state)
+
         draft = self._call(
             agent_input,
             tool_name="consultation_prepare_draft",
@@ -282,8 +347,8 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
                 "user_id": self.runtime.user_id,
                 "member_id": self.runtime.member_id,
                 "payload": {
-                    "chief_complaint": payload.get("chief_complaint", payload.get("symptoms", "")),
-                    "symptoms": payload.get("symptoms", ""),
+                    "chief_complaint": triage_state["confirmed_slots"].get("chief_complaint", ""),
+                    "symptoms": triage_state["confirmed_slots"],
                     "medication_changes": payload.get("medication_changes", ""),
                     "materials": payload.get("materials", []),
                 },
@@ -299,7 +364,10 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
                 tool_name="create_confirmation_draft",
                 summary="已整理复诊材料、科室和可选时间，生成待确认的复诊申请草稿。",
                 payload={
-                    "draft_content": self._data(draft).get("data", {}),
+                    "draft_content": json.dumps(
+                        self._data(draft).get("data", {}),
+                        ensure_ascii=False,
+                    ),
                     "profile": self._data(profile),
                     "knowledge": self._data(knowledge),
                     "department_candidates": department_data.get("candidates", []),
@@ -318,7 +386,7 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
 
 
 class RuntimeMedicationAgent(RuntimeDomainAgent):
-    """Read medication facts and prepare refill, pharmacy or reminder drafts."""
+    """读取用药事实，并准备续方、购药或提醒草稿。"""
 
     role = "MedicationAgent"
     allowed_tools = (
@@ -489,7 +557,7 @@ class RuntimeMedicationAgent(RuntimeDomainAgent):
 
 
 class RuntimeReportAgent(RuntimeDomainAgent):
-    """Parse report material and create a source-backed health-record draft."""
+    """处理报告材料，并返回带来源引用的解释。"""
 
     role = "ReportAgent"
     allowed_tools = (
@@ -497,7 +565,6 @@ class RuntimeReportAgent(RuntimeDomainAgent):
         "inspect_medical_image",
         "search_business_knowledge",
         "query_health_profile",
-        "create_health_record_draft",
     )
 
     def _execute(self, agent_input: DomainAgentInput) -> AgentTaskResult:
@@ -529,6 +596,8 @@ class RuntimeReportAgent(RuntimeDomainAgent):
                 missing_information=("report_text_or_image",),
             )
 
+        # 这里处理的是“已完成上传/解析后”提交给业务任务的文本。耗时 PDF/OCR
+        # 解析已在报告上传后台任务中完成，所以不会占住 Supervisor 的主执行链。
         parsed = self._call(
             agent_input,
             tool_name="parse_medical_document",
@@ -575,39 +644,17 @@ class RuntimeReportAgent(RuntimeDomainAgent):
         if isinstance(knowledge, AgentTaskResult):
             return knowledge
 
-        if (
-            self.runtime.should_prepare_confirmation(self.role)
-            and not self.runtime.input_payload.get("analysis_only", False)
-        ):
-            self.runtime.prepare_confirmation(
-                agent_role=self.role,
-                action_type="health_record",
-                tool_name="create_health_record_draft",
-                summary="已整理报告内容，生成待确认的健康记录草稿。",
-                payload={
-                    "user_id": self.runtime.user_id,
-                    "member_id": self.runtime.member_id,
-                    "idempotency_key": self.runtime.input_payload.get(
-                        "idempotency_key", self.runtime.run_id
-                    ),
-                    "summary": "报告解读结果草稿",
-                    "event_type": payload.get("event_type", "medical_report_explanation"),
-                    "payload": {
-                        "document_type": payload.get("document_type", "medical_report"),
-                        "parsed_content": self._data(parsed),
-                        "image_quality": self._data(image_quality) if image_quality else None,
-                        "knowledge_evidence": self._data(knowledge),
-                        "explanation_boundary": "仅做信息整理和来源解释，不替代医生诊断或调整处方。",
-                    },
-                    "source_document_id": payload.get("source_document_id"),
-                },
-            )
+        self.runtime.set_final_answer(
+            "报告文件已完成解析和结构化整理。页面将展示识别到的指标、原文片段和来源；"
+            "这些内容只用于帮助阅读报告，不构成疾病诊断、治疗或用药建议。"
+        )
 
         return self._result(
             agent_input,
             facts={
                 "workflow_action": "prepare_report_explanation",
                 "medical_claims_generated": False,
+                "source_document_id": payload.get("source_document_id"),
             },
             requested_confirmation=False,
         )
@@ -616,7 +663,7 @@ class RuntimeReportAgent(RuntimeDomainAgent):
 def build_runtime_domain_agent_registry(
     runtime: RuntimeAgentContext,
 ) -> dict[DomainAgentRole, DomainAgent]:
-    """Create fresh runtime Agents for one run; no state is shared across runs."""
+    """为一次运行创建新的领域 Agent，运行之间不共享状态。"""
 
     return {
         "TriageAgent": RuntimeTriageAgent(runtime),

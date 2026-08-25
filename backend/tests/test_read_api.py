@@ -105,7 +105,7 @@ def test_report_reads_follow_the_frozen_detail_contract_and_member_scope(
     assert cross_member.json()["error"]["code"] == "not_found"
 
 
-def test_report_upload_returns_ready_structured_metrics_without_confirmation(
+def test_report_upload_returns_processing_then_ready_structured_metrics_without_confirmation(
     api_client: tuple[TestClient, dict[str, str]],
 ) -> None:
     client, ids = api_client
@@ -120,11 +120,21 @@ def test_report_upload_returns_ready_structured_metrics_without_confirmation(
     )
     assert uploaded.status_code == 201
     report_id = uploaded.json()["report"]["id"]
-    assert uploaded.json()["report"]["status"] == "ready"
-    assert uploaded.json()["metric_count"] == 1
+    # TestClient 会等待后台任务结束，但 HTTP 响应在任务开始前已经冻结；真实
+    # 浏览器会立刻看到 processing，再通过 GET 读取 ready 结果。
+    assert uploaded.json()["report"]["status"] == "processing"
+    assert uploaded.json()["metric_count"] == 0
     detail = client.get(f"/api/family-members/{ids['father_id']}/reports/{report_id}")
     assert detail.status_code == 200
     assert detail.json()["metrics"][0]["name"] == "血糖"
+    assert detail.json()["metrics"][0]["interpretation_status"] == "within_range"
+    assert detail.json()["metrics"][0]["reference_range"] == {
+        "low": 3.9,
+        "high": 6.1,
+        "display_text": "3.9-6.1",
+    }
+    assert "位于本报告提供的参考范围内" in detail.json()["metrics"][0]["explanation"]
+    assert "1 项指标" in detail.json()["summary"]["text"]
     assert detail.json()["safety"]["requires_professional_review"] is True
 
 

@@ -22,7 +22,7 @@ from app.agent.safety_confirmation import (
     ThreeLayerSafetyGuard,
     build_confirmation_scope,
 )
-from app.agent.workflow_schemas import WorkflowFinalAnswerDraft
+from app.agent.workflow_schemas import TriageClarificationDraft, WorkflowFinalAnswerDraft
 from app.providers import build_mock_provider_registry
 from app.providers.registry import ProviderRegistry
 from app.rag.retriever import create_knowledge_retriever
@@ -55,6 +55,22 @@ def _deterministic_product_answer(request: ModelCallRequest) -> dict[str, Any]:
         except json.JSONDecodeError:
             payload = {}
 
+    if request.response_schema_name == "TriageClarificationDraft":
+        slot = str(payload.get("missing_slot") or "chief_complaint")
+        questions = {
+            "chief_complaint": "请再描述一下目前最主要的不适，以及最困扰你的表现是什么？",
+            "onset_time": "结合你刚才描述的情况，这些不适最早大约从什么时候开始？",
+            "duration": "这些不适每次大约持续多久，是间歇出现还是一直存在？",
+            "severity": "目前不适对活动或休息影响多大？也可以用 0～10 分描述严重程度。",
+            "associated_symptoms": "除了已经提到的不适，是否还有发热、胸闷、呼吸困难等伴随表现？没有也请说明。",
+        }
+        return {
+            "slot": slot,
+            "question": questions.get(slot, "请补充当前预问诊还缺少的信息。"),
+            "reason": "用于补齐预问诊结构化信息和就医紧急度判断。",
+            "emergency_reminder": False,
+        }
+
     waiting = bool(payload.get("waiting_for_user_confirmation", False))
     confirmed = bool(payload.get("human_confirmation_present", False))
     return {
@@ -85,6 +101,7 @@ class ProductWorkflowState(TypedDict, total=False):
     intent: str
     user_goal: str
     user_input: str
+    clarification_input: str
     input_payload: dict[str, Any]
     provider_mode: ProviderMode
     human_confirmation_granted: bool
@@ -98,6 +115,7 @@ class ProductWorkflowState(TypedDict, total=False):
     tool_calls: list[dict[str, Any]]
     provider_calls: list[dict[str, Any]]
     model_call_trace: dict[str, Any]
+    clarification_model_trace: dict[str, Any]
     degraded: bool
     errors: list[str]
     confirmation_request: dict[str, Any]
@@ -113,7 +131,6 @@ class ProductWorkflowState(TypedDict, total=False):
     orchestration_run: dict[str, Any]
     unified_graph_version: str
     unified_visited_nodes: list[str]
-
 
 class FamilyHealthProductWorkflow:
     """Bounded workflow for the three 4B business branches.
@@ -156,6 +173,71 @@ class FamilyHealthProductWorkflow:
             knowledge_retriever=self.retriever,
         )
         self.graph = self._build_graph()
+
+    def generate_triage_clarification(
+        self,
+        state: ProductWorkflowState,
+        *,
+        missing_slot: str,
+        triage_state: dict[str, Any],
+    ) -> str:
+        """Generate one bounded question while keeping symptom values server-side."""
+
+        fallback_questions = {
+            "chief_complaint": "请描述目前最主要的不适；这里只做症状整理和就医准备，不作诊断。",
+            "onset_time": "这些不适最早大约从什么时候开始？",
+            "duration": "每次大约持续多久，是间歇出现还是一直存在？",
+            "severity": "目前程度如何？可描述对活动的影响，或按 0～10 分表示。",
+            "associated_symptoms": "是否还伴有其他不适？如果没有，请直接回答“没有”。",
+        }
+        confirmed = triage_state.get("confirmed_slots", {})
+        collected_slot_names = (
+            sorted(str(key) for key in confirmed)
+            if isinstance(confirmed, dict)
+            else []
+        )
+        payload = {
+            "missing_slot": missing_slot,
+            "collected_slot_names": collected_slot_names,
+            "remaining_slot_names": triage_state.get("missing_slots", []),
+            "clarification_turn": triage_state.get("clarification_turn", 0),
+        }
+        result = self.model_gateway.invoke(
+            ModelCallRequest(
+                run_id=state["run_id"],
+                task_id=state["task_id"],
+                member_id=state["member_id"],
+                purpose="triage_dynamic_clarification",
+                max_output_tokens=256,
+                messages=(
+                    ModelMessage(
+                        role="system",
+                        content=(
+                            "Return only valid JSON for TriageClarificationDraft. "
+                            "Ask exactly one natural Chinese pre-consultation question for missing_slot. "
+                            "Vary the wording with clarification_turn, but never request a slot already listed as collected. "
+                            "Do not diagnose, prescribe, change medication, or claim a disease. "
+                            "Required keys: slot, question, reason, emergency_reminder. "
+                            "The slot must exactly equal missing_slot."
+                        ),
+                    ),
+                    ModelMessage(role="user", content=json.dumps(payload, ensure_ascii=False)),
+                ),
+            ),
+            TriageClarificationDraft,
+        )
+        state["clarification_model_trace"] = result.trace.model_dump(mode="json")
+        state["model_call_trace"] = state["clarification_model_trace"]
+        if result.trace.fallback_used:
+            state["degraded"] = True
+            state.setdefault("errors", []).append(
+                f"triage_clarification_fallback:{result.trace.fallback_reason}"
+            )
+        if result.output is None or result.output.slot != missing_slot:
+            state["degraded"] = True
+            state.setdefault("errors", []).append("triage_clarification_model_failed")
+            return fallback_questions.get(missing_slot, "请补充预问诊所需信息。")
+        return result.output.question
 
     def close(self) -> None:
         """Release an HTTP client when a live provider was configured."""
@@ -365,7 +447,7 @@ class FamilyHealthProductWorkflow:
             request_payload=payload,
         )
         action_decision = self.safety_guard.action(
-            message=f"{state.get('user_input', '')} {summary}",
+            message=f"{self._safety_message(state)} {summary}",
             user_id=state["user_id"],
             member_id=state["member_id"],
             expected_user_id=scope.user_id,
@@ -444,7 +526,7 @@ class FamilyHealthProductWorkflow:
     def _safety_entry(self, state: ProductWorkflowState) -> ProductWorkflowState:
         self._visit(state, "safety_entry")
         decision = self.safety_guard.request(
-            message=state.get("user_input", ""),
+            message=self._safety_message(state),
             member_id=state["member_id"],
         )
         self._record_safety_decision(state, decision)
@@ -457,6 +539,39 @@ class FamilyHealthProductWorkflow:
             state["confirmation_state"] = "NONE"
             state["status"] = "running"
         return state
+
+    @staticmethod
+    def _safety_message(state: ProductWorkflowState) -> str:
+        """Combine the immutable complaint with all confirmed Triage slots."""
+
+        parts = [
+            str(state.get("user_input") or "").strip(),
+            str(state.get("clarification_input") or "").strip(),
+        ]
+        input_payload = state.get("input_payload")
+        if not isinstance(input_payload, dict):
+            input_payload = {}
+        triage_candidates = [
+            state.get("triage_state"),
+            input_payload.get("triage_state"),
+        ]
+        for candidate in triage_candidates:
+            if not isinstance(candidate, dict):
+                continue
+            confirmed = candidate.get("confirmed_slots")
+            if isinstance(confirmed, dict):
+                parts.extend(str(value).strip() for value in confirmed.values())
+        for slot in (
+            "chief_complaint",
+            "onset_time",
+            "duration",
+            "severity",
+            "associated_symptoms",
+        ):
+            value = input_payload.get(slot)
+            if value is not None:
+                parts.append(str(value).strip())
+        return " ".join(dict.fromkeys(part for part in parts if part))
 
     def _route_after_entry(self, state: ProductWorkflowState) -> str:
         if state.get("status") == "blocked":
@@ -801,7 +916,7 @@ class FamilyHealthProductWorkflow:
         decision = self.safety_guard.action(
             message=" ".join(
                 [
-                    state.get("user_input", ""),
+                    self._safety_message(state),
                     request.get("summary", "") if isinstance(request, dict) else "",
                 ]
             ),
@@ -926,7 +1041,7 @@ class FamilyHealthProductWorkflow:
 
         action_decision = self.safety_guard.action(
             message=" ".join(
-                [state.get("user_input", ""), str(request.get("summary", ""))]
+                [self._safety_message(state), str(request.get("summary", ""))]
             ),
             user_id=state["user_id"],
             member_id=state["member_id"],
@@ -1012,6 +1127,8 @@ class FamilyHealthProductWorkflow:
         )
         payload = {
             "business_domain": state.get("business_domain"),
+            "user_question": state.get("user_input", ""),
+            "structured_symptoms": state.get("triage_state", {}),
             "status": state.get("status"),
             "template": state.get("final_answer", ""),
             "waiting_for_user_confirmation": waiting,
@@ -1019,6 +1136,16 @@ class FamilyHealthProductWorkflow:
             "contains_factual_claims": bool(state.get("source_refs")),
             "source_count": len(state.get("source_refs", [])),
             "safety_flags": list(state.get("safety_flags", [])),
+            "evidence": [
+                {
+                    "source_id": source.get("source_id"),
+                    "source_type": source.get("source_type"),
+                    "provider": source.get("provider"),
+                    "title": (source.get("source_metadata") or {}).get("title"),
+                }
+                for source in state.get("source_refs", [])
+                if isinstance(source, dict) and source.get("source_id")
+            ],
             "claims": [claim.model_dump(mode="json") for claim in claim_candidates],
         }
         result = self.model_gateway.invoke(
@@ -1032,7 +1159,7 @@ class FamilyHealthProductWorkflow:
                 # before Pydantic validation, especially when source IDs are
                 # UUIDs.  Keep the payload bounded but leave enough room for
                 # one complete structured answer.
-                max_output_tokens=1024,
+                max_output_tokens=2048,
                 messages=(
                     ModelMessage(
                         role="system",
@@ -1044,6 +1171,8 @@ class FamilyHealthProductWorkflow:
                             "human_confirmation_present (boolean), and "
                             "action_status (one of none, draft, "
                             "awaiting_confirmation, executed). "
+                            "Answer the supplied user_question using only the "
+                            "structured symptoms, prepared evidence and template. "
                             "Copy the prepared claims array exactly; do not add, "
                             "remove, or rewrite claims. Keep the booleans and "
                             "action_status consistent with the supplied workflow "
@@ -1143,7 +1272,7 @@ class FamilyHealthProductWorkflow:
                 ModelCallRequest(
                     run_id=state["run_id"], task_id=state["task_id"], member_id=state["member_id"],
                     purpose=f"business_{state['business_domain']}_final_answer_repair",
-                    max_output_tokens=1024,
+                    max_output_tokens=2048,
                     messages=(
                         ModelMessage(role="system", content=(
                             "Return only valid JSON for WorkflowFinalAnswerDraft. This is one bounded, "

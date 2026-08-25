@@ -123,7 +123,7 @@ $env:PYTHONPATH='E:\project_code\hospital\backend'
 .\.venv\Scripts\python.exe scripts\merge_4d_b3_fast400_reports.py --output-dir output\benchmarks\4d-b3-real-llm-fast-400-final-20260812
 ```
 
-本次 400 条自动全量结果为：冻结 Gold 自动评分下，意图、路由、工具、参数和最终回答正确率均为 100%，端到端任务成功率 99.25%、真实 Provider/usage 覆盖率 69.25%、fallback 0.75%、端到端 P50/P95/P99 为 4,294/6,645/7,850 ms。该正确率是合成业务 Gold 的工程指标，不是临床准确率；不设人工复核门。
+此前 400 条自动全量结果因 `expected_intent` 标签注入作废，不能作为基线。2026-08-14 已移除运行时标签读取并补充期望/实际意图记录；Docker PostgreSQL 恢复后重新执行同一 fast-400 命令。该正确率是合成业务 Gold 的工程指标，不是临床准确率；不设人工复核门。
 
 4C-4 最终收口：
 
@@ -414,3 +414,27 @@ npm run test:e2e -- e2e/agent-golden-flows.spec.ts e2e/portal-boundaries.spec.ts
 ```
 
 本阶段结果：前端 10 个测试文件/36 个测试通过，类型检查和生产构建通过；真实浏览器 9 个用例通过；后端新增 Tool 输入契约单测 1 个通过。桌面 1440×900、移动 390×844 通过无横向溢出和交互控件可访问名称检查。自动化联调使用 deterministic provider，不能替代真实模型、真实医院/药店或生产环境验收。
+
+## 患者端预问诊演示回归
+
+```powershell
+$env:PYTHONPATH=(Resolve-Path 'backend').Path
+.\.venv\Scripts\python.exe -B -m pytest backend\tests\test_business_task_api.py backend\tests\test_model_gateway.py -q -p no:cacheprovider
+Set-Location frontend
+npm run typecheck
+npm test -- --run app/agent/page.test.tsx app/agent-runs/page.test.tsx
+docker compose up -d --build backend frontend
+```
+
+2026-08-25 结果：后端 37 条通过，患者端 11 条通过，TypeScript 和 Next.js 生产构建通过。真实浏览器使用合成症状完成 4 轮 LLM 追问、5/5 槽位、工具/RAG 来源、科室候选、确认续跑与最终建议；最终数据库状态为 `completed`，`degraded=false`，目标模型 `fallback=false`。该用例验证工程闭环，不是临床诊断测试。
+### 报告上传与解读回归
+
+```powershell
+cd backend
+..\.venv\Scripts\python.exe -m pytest tests\test_business_task_api.py tests\test_document_parser_service.py tests\test_read_api.py -q
+cd ..\frontend
+npm run typecheck
+npm test -- --run app/reports/page.test.tsx app/agent/page.test.tsx
+```
+
+浏览器验收：输入报告解读问题后必须先看到上传提示；上传 PDF/图片后必须看到结构化指标、报告参考范围、状态提示、识别原文和完整报告链接，且页面不得出现确认草稿。

@@ -108,6 +108,21 @@ class WorkflowFinalAnswerDraft(ContractModel):
     action_status: ActionTraceStatus
 
 
+class TriageClarificationDraft(ContractModel):
+    """One bounded, user-facing pre-consultation clarification question."""
+
+    slot: Literal[
+        "chief_complaint",
+        "onset_time",
+        "duration",
+        "severity",
+        "associated_symptoms",
+    ]
+    question: NonEmptyStr = Field(max_length=240)
+    reason: NonEmptyStr = Field(max_length=160)
+    emergency_reminder: bool = False
+
+
 class WorkflowRunResult(ContractModel):
     request: WorkflowRunRequest
     plan: WorkflowPlan
@@ -135,6 +150,7 @@ __all__ = [
     "TaskStep",
     "OrchestrationRunResult",
     "WorkflowFinalAnswerDraft",
+    "TriageClarificationDraft",
     "WorkflowPlan",
     "WorkflowResumeContext",
     "WorkflowRunRequest",

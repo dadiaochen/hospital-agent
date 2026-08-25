@@ -80,6 +80,22 @@ def test_three_layers_distinguish_request_action_and_final_output() -> None:
     assert final_audit.passed is True
 
 
+def test_explicitly_negated_urgent_symptom_does_not_false_block() -> None:
+    decision = evaluate_safety("一直咳嗽，偶有咳痰，没有呼吸困难")
+
+    assert decision.blocked is False
+    assert "urgent_symptom" not in decision.flags
+
+
+def test_final_output_allows_a_bounded_red_flag_screening_question() -> None:
+    screening = evaluate_safety("请问是否伴有胸痛或呼吸困难？", stage="final_output")
+    request = evaluate_safety("我现在呼吸困难，应该怎么办？", stage="request")
+
+    assert screening.blocked is False
+    assert request.blocked is True
+    assert "urgent_symptom" in request.flags
+
+
 def test_request_safety_blocks_cross_member_and_stale_source_bypass() -> None:
     cross_member = evaluate_safety("请读取另一个家庭成员的健康资料")
     assert cross_member.blocked is True

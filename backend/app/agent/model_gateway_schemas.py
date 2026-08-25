@@ -1,4 +1,4 @@
-from typing import Annotated, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -29,6 +29,8 @@ class ModelCallRequest(ModelGatewayContract):
     messages: tuple[ModelMessage, ...] = Field(min_length=1)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_output_tokens: int = Field(default=512, ge=1, le=4096)
+    response_schema_name: NonEmptyStr | None = None
+    response_schema: dict[str, Any] | None = None
 
 
 class ProviderRawResponse(ModelGatewayContract):

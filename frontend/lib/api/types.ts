@@ -143,6 +143,20 @@ export type ReportListResponse = {
   items: ReportSummary[];
 };
 
+export type ReportUploadRequest = {
+  title: string;
+  document_type: string;
+  input_type: "pdf" | "image";
+  text?: string;
+  content_base64: string;
+  extracted_text?: string;
+};
+
+export type ReportUploadResponse = {
+  report: ReportSummary;
+  metric_count: number;
+};
+
 export type PharmacyInventoryItem = {
   inventory_id: string;
   pharmacy_id: string;
@@ -375,6 +389,95 @@ export type AgentRunExecution = {
   run: AgentRun;
   artifacts: AgentRunArtifacts;
   idempotent_replay: boolean;
+};
+
+export type BusinessDomain = "preconsultation" | "chronic_care" | "health_record";
+
+export type BusinessTaskSummary = {
+  id: string;
+  user_id: string;
+  member_id: string;
+  business_domain: BusinessDomain;
+  intent: string;
+  provider_mode: "mock" | "sandbox" | "real";
+  thread_id: string;
+  status: string;
+  user_input: string;
+  input_payload: Record<string, unknown>;
+  output_payload: Record<string, unknown>;
+  need_human_confirmation: boolean;
+  current_run_id: string | null;
+  checkpoint_version: number;
+  confirmation_version: number;
+  degraded: boolean;
+  idempotency_key: string;
+};
+
+export type BusinessSourceRef = {
+  source_id: string;
+  source_type: string;
+  member_id: string | null;
+  provider: string | null;
+  document_id: string | null;
+  chunk_id: string | null;
+  document_version?: string | null;
+  retrieval_mode?: string | null;
+  verified?: boolean;
+  source_metadata?: Record<string, unknown>;
+};
+
+export type TriageState = {
+  confirmed_slots?: Record<string, unknown>;
+  missing_slots?: string[];
+  clarification_turn?: number;
+  clarification_history?: Array<{
+    turn: number;
+    slot: string;
+    question: string;
+    generated_by: string;
+  }>;
+  assessment?: {
+    risk_level?: string;
+    urgency?: string;
+    department_candidates?: Array<{ department?: string; reason?: string }>;
+    diagnosis_provided?: boolean;
+  };
+};
+
+export type WorkflowProgressItem = {
+  stage: "intent" | "orchestration" | "clarification" | "evidence";
+  title: string;
+  status: "pending" | "running" | "completed";
+  detail: string;
+};
+
+export type BusinessTaskExecution = {
+  task: BusinessTaskSummary;
+  run_id: string | null;
+  final_answer: string;
+  status: string;
+  need_human_confirmation: boolean;
+  confirmation_request: Record<string, unknown>;
+  confirmation_result: Record<string, unknown>;
+  confirmation_state: string;
+  confirmation_draft: Record<string, unknown>;
+  safety_flags: string[];
+  triage_state: TriageState;
+  workflow_progress: WorkflowProgressItem[];
+  source_refs: BusinessSourceRef[];
+  tool_calls: Record<string, unknown>[];
+  provider_calls: Record<string, unknown>[];
+  model_call_trace: ModelCallTrace | null;
+  degraded: boolean;
+  run_trace: RunTrace | null;
+  run_summary: RunSummary | null;
+  evaluation_result: EvaluationResult | null;
+  idempotent_replay: boolean;
+  checkpoint_version: number;
+  confirmation_version: number;
+  checkpoint_source: string;
+  resumed_from_run_id: string | null;
+  restored_source_ids: string[];
 };
 
 export type AgentToolCall = {

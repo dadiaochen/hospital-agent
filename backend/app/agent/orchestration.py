@@ -1,9 +1,8 @@
-"""One-shot planning and bounded DAG supervision for 4D-B2.2.
+"""一次性规划与有界 DAG 调度内核。
 
-This module is intentionally a small deterministic orchestration kernel.  It
-does not call an LLM, database, HTTP API, Tool Registry, or LangGraph.  Those
-integrations belong to the business graph; this layer proves route, dependency,
-bounded fan-out/fan-in, retry, degradation, and termination contracts.
+本模块刻意保持为小型确定性编排内核：不调用 LLM、数据库、HTTP API、Tool Registry
+或 LangGraph。这些集成属于业务图；本层只验证路由、依赖关系、有界 fan-out/fan-in、
+重试、降级与终止的编排契约。
 """
 
 from __future__ import annotations
@@ -51,7 +50,7 @@ _READ_ONLY_TOOLS = frozenset(
 
 
 class DeterministicTaskPlanner:
-    """Create one bounded plan and never mutate it during execution."""
+    """创建一份有界计划，执行期间不再修改它。"""
 
     def __init__(self, *, max_steps: int = 3, max_parallelism: int = 3) -> None:
         if not 1 <= max_steps <= 3:
@@ -62,6 +61,8 @@ class DeterministicTaskPlanner:
         self.max_parallelism = max_parallelism
 
     def plan(self, route: ComplexityRoute) -> TaskPlan:
+        # Planner 只运行一次：把 Router 的角色和依赖提示冻结成 DAG。之后的
+        # Supervisor 只能执行这个计划，不能临时增加角色、工具或用户目标。
         if route.route_mode != "complex_cross_domain" or not route.requires_planner:
             raise ValueError("TaskPlanner only accepts complex routes")
         if len(route.target_roles) > self.max_steps:
@@ -90,10 +91,9 @@ class DeterministicTaskPlanner:
                     role=role,
                     objective=_OBJECTIVES[role],
                     dependencies=dependencies_by_role[role],
-                    # A full role allowlist can include a draft/write tool.
-                    # Marking that step read-only would allow unsafe fan-out;
-                    # explicit read-only plans can still be constructed for
-                    # offline DAG tests with a narrower allowlist.
+                    # 完整角色工具白名单可能含有草稿/写入工具。把这种步骤误标为
+                    # 只读会造成不安全的并行；离线 DAG 测试可以自行传入更窄的
+                    # 只读工具集合。
                     read_only=all(tool in _READ_ONLY_TOOLS for tool in allowed_tools),
                     allowed_tools=allowed_tools,
                     required_source_types=("tool_evidence",),
@@ -120,12 +120,10 @@ class DeterministicTaskPlanner:
 
 
 def _topological_roles(route: ComplexityRoute) -> tuple[DomainAgentRole, ...]:
-    """Order hinted roles before their dependants without changing the route.
+    """在不改变路由语义的前提下，将上游角色排在依赖它的角色之前。
 
-    The route preserves the Router's signal order for auditability.  The
-    Planner is the first component allowed to turn that set into execution
-    order.  A cycle is intentionally left for ``TaskPlan`` to reject with its
-    normal acyclic-DAG validation error.
+    路由保留 Router 的信号顺序，方便审计；Planner 是第一个可以把角色集合转换为
+    执行顺序的组件。若存在环，则交由 ``TaskPlan`` 的无环 DAG 校验统一拒绝。
     """
 
     roles = list(route.target_roles)
@@ -149,11 +147,10 @@ def _topological_roles(route: ComplexityRoute) -> tuple[DomainAgentRole, ...]:
 
 
 class DeterministicBoundedSupervisor:
-    """Execute a frozen plan with bounded, deterministic fan-out/fan-in.
+    """以有界、确定性的 fan-out/fan-in 方式执行冻结计划。
 
-    The parallel branch only invokes domain agents whose plan steps are both
-    dependency-ready and marked ``read_only``. Results are collected in plan
-    order, so completion timing cannot change the reducer output.
+    并行分支只会执行“依赖已满足且标记为 ``read_only``”的领域 Agent 步骤。结果按
+    计划顺序汇总，因此实际完成先后不会改变 reducer 输出。
     """
 
     def __init__(
@@ -196,7 +193,10 @@ class DeterministicBoundedSupervisor:
         execution_mode: ExecutionMode | None = None,
         context_mode: ContextMode | None = None,
     ) -> OrchestrationRunResult:
-        """Route and execute one request within server-owned bounds."""
+        # 入口先区分简单和跨领域任务。简单任务直达一个 Agent；复杂任务才需要
+        # Planner 产生依赖图。两种路径都返回同一种结构化结果，方便 Trace、前端
+        # 和 Evaluator 使用同一份证据。
+        """在服务端限定的边界内，完成一次路由和执行。"""
 
         if runtime_options is not None and (
             execution_mode is not None or context_mode is not None
@@ -349,8 +349,8 @@ class DeterministicBoundedSupervisor:
                 runtime_options=runtime_options,
             )
 
-            # Results are already returned in frozen plan order, regardless of
-            # which worker finished first. This is the deterministic reducer.
+            # 批量结果始终按冻结计划顺序返回，不受工作线程完成先后影响；这就是
+            # 确定性 reducer 的作用。
             for step, result in zip(batch, batch_results, strict=True):
                 results.append(result)
                 role_calls[step.role] = role_calls.get(step.role, 0) + 1
@@ -415,12 +415,9 @@ class DeterministicBoundedSupervisor:
                                 max_steps=self.max_supervisor_steps,
                             )
                         )
-                        # Preserve the failure in the reducer, but release
-                        # this step from the pending set.  A sibling step with
-                        # satisfied dependencies may still provide the
-                        # read-only evidence required to finish a bounded
-                        # cross-domain run.  Dependent steps remain blocked by
-                        # the unchanged ``completed_steps`` set.
+                        # reducer 会保留失败结果，但会从 pending 集合移除该步骤。
+                        # 已满足依赖的同级只读步骤仍可提供完成跨领域任务所需证据；
+                        # 真正依赖该失败步骤的下游仍因 completed_steps 未更新而阻塞。
                         terminal_failure = True
                         pending_steps.pop(step.step_id, None)
                         continue
@@ -504,7 +501,7 @@ class DeterministicBoundedSupervisor:
         runtime_options: EvalRuntimeOptions,
         capacity: int,
     ) -> tuple[PlanStep, ...]:
-        """Select one safe batch without changing the frozen plan."""
+        """在不修改冻结计划的前提下，选择一个可安全执行的步骤批次。"""
 
         if runtime_options.execution_mode == "serial":
             return (ready_steps[0],)
@@ -517,9 +514,8 @@ class DeterministicBoundedSupervisor:
         if parallel_limit <= 1:
             return (ready_steps[0],)
 
-        # A write-capable step is deliberately isolated. In this phase the
-        # planner emits read-only steps, but the rule is enforced for custom
-        # plans and future business write steps too.
+        # 具备写能力的步骤必须隔离执行。本阶段 Planner 默认生成只读步骤，但
+        # 对自定义计划和未来写操作同样强制这条规则。
         if not self._is_parallel_safe(ready_steps[0]):
             return (ready_steps[0],)
 
@@ -549,6 +545,8 @@ class DeterministicBoundedSupervisor:
         results_by_step: Mapping[str, AgentTaskResult],
         runtime_options: EvalRuntimeOptions,
     ) -> tuple[AgentTaskResult, ...]:
+        # 每个 step 只看到自己的 allowed_tools 和依赖步骤的结构化结果，不能
+        # 接触完整聊天历史或其他成员的数据。
         def execute(step: PlanStep) -> AgentTaskResult:
             return self._execute_step(
                 request=request,
@@ -571,6 +569,8 @@ class DeterministicBoundedSupervisor:
             max_workers=len(batch),
             thread_name_prefix="bounded-agent",
         ) as pool:
+            # 只有 Planner 已声明为只读、无依赖冲突的步骤才会走到这里。
+            # 结果仍按 step_id 合并，避免“谁先完成谁先改变结果”的不确定性。
             futures = {step.step_id: pool.submit(execute, step) for step in batch}
             return tuple(futures[step.step_id].result() for step in batch)
 
@@ -583,7 +583,7 @@ class DeterministicBoundedSupervisor:
         runtime_options: EvalRuntimeOptions,
     ) -> tuple[AgentTaskResult, ...]:
         if runtime_options.context_mode == "all_history":
-            # This is structured synthetic history, never raw conversation.
+            # 这里是结构化合成历史，绝不能放入原始聊天全文。
             return tuple(results)
         return tuple(
             results_by_step[dependency]
@@ -709,9 +709,8 @@ def _termination_for_result(result: AgentTaskResult, *, prefix: str) -> str:
     return result.failure_reason or f"{prefix}_{result.status}"
 
 
-# Public names used in the architecture documents.  The deterministic class
-# names remain available so tests and future model-assisted implementations can
-# distinguish policy from provider-backed behavior.
+# 架构文档使用的公开名称。保留 deterministic 类名，方便测试和未来模型辅助实现
+# 区分“规则策略”与“真实 Provider 支持的行为”。
 TaskPlanner = DeterministicTaskPlanner
 BoundedSupervisor = DeterministicBoundedSupervisor
 

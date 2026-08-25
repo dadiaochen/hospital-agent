@@ -45,6 +45,9 @@ class Settings(BaseModel):
         default_factory=lambda: int(os.getenv("TASK_CHECKPOINT_TTL_SECONDS", "900")),
         ge=1,
     )
+    report_upload_dir: str = Field(
+        default_factory=lambda: os.getenv("REPORT_UPLOAD_DIR", "var/reports")
+    )
     rag_vector_enabled: bool = Field(
         default_factory=lambda: _env_bool("RAG_VECTOR_ENABLED", False)
     )

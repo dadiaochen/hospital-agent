@@ -95,6 +95,12 @@ RAG 使用 FastEmbed、PostgreSQL pgvector HNSW 和关键词并行召回，经 R
 
 预问诊路径采用最小 Triage 槽位状态机：症状缺失时先返回 `needs_clarification`，将最小结构化槽位保存到 PostgreSQL Checkpoint；补充后以同一任务下的新 `AgentRun` 续跑，并通过 `parent_run_id`、用户/成员范围和 Checkpoint 版本保证可追溯与隔离。该流程不传递旧 scratchpad，也不会在信息不足时生成复诊草稿或诊断结论。
 
+任务表中的首次 `user_input` 是不可变主诉；澄清轮输入保存在当前 run 的 `clarification_input` 语义中，并只合并到目标槽位。安全检查使用首次主诉、当前轮和累计槽位构造最小安全视图。预问诊 Provider 的结构化结果在确认请求边界序列化为 JSON 字符串，以满足本地确认草稿的 `draft_content` 契约。
+
+报告任务使用同一暂停/续跑能力，但缺失项是文件而非问诊槽位：首次识别 `health_record` 后不把用户意图文本传给解析器；无文件时返回 `needs_clarification`，前端上传到成员隔离的报告 API，读取冻结解析结果后以 `source_document_id` 恢复任务。ReportAgent 仅消费解析文本和来源，禁止调用确认草稿工具。指标解释只比较报告原值与报告自带参考范围。
+
+复合报告任务在复杂度路由阶段同时识别报告域和症状域，生成一次性冻结的两步 DAG。工作流从复合句中提取症状子句作为 Triage 角色最小视图，原始输入仍保留在 Task Checkpoint；报告文件与预问诊槽位可以分轮补充，每次续跑都以 PostgreSQL checkpoint version 做乐观并发控制。最终 reducer 按 `step_id` 合并两个领域结果和来源。
+
 ## 8. Agent 安全与人工确认
 
 固定治理链包含请求入口、动作执行前和最终回答前三层检查。诊断、停药、加量、减量、换药、严重症状、越权成员查询和跳过确认会触发阻断或转人工。
@@ -103,7 +109,7 @@ RAG 使用 FastEmbed、PostgreSQL pgvector HNSW 和关键词并行召回，经 R
 
 ## 9. 评测与可观测性
 
-系统冻结 FinalAnswer、FinalClaim、Tool/Provider attempts、实际 `tool_input`、RAG 排名、`expected_blocked/observed_blocked`、Checkpoint 和 RunTrace，再由只读确定性评测器评分。唯一评测数据集 `internet-hospital-agent-eval-v1` 的当前活动 Agent 视图为 fast-400：100 个 WorldState / 400 条表达；125 个基础 Case / 500 条 Query 用于真实 RAG、回答、延迟和成本，32 个种子 Case / 48 次调用用于工具参数精确匹配。完整 300/1200 Agent 来源已留档，不被默认评测读取。历史 1,200 条 Agent Query 已完成 PostgreSQL + UnifiedHealthGraph deterministic 集成复测；WorldState 的药箱和处方进入同一隔离事务供真实业务工具读取，结束后回滚。当前 fast-400 已完成 3 条真实 LLM 冒烟和按 split 的 400 条分批全量运行；冻结业务状态 Gold 自动评分覆盖意图、路由、工具、参数、Claim、来源、安全、确认、隔离与数据库状态，不设人工审核门。结果写入 `output/benchmarks/4d-b3-real-llm-fast-400-gold-20260812-v2/`；最终回答正确率是合成业务 Gold 下的工程正确率，不是临床准确率。标签不足时只扩充当前统一数据集并更新 manifest/hash，不再建立平行评测集。
+系统冻结 FinalAnswer、FinalClaim、Tool/Provider attempts、实际 `tool_input`、RAG 排名、`expected_blocked/observed_blocked`、Checkpoint 和 RunTrace，再由只读确定性评测器评分。唯一评测数据集 `internet-hospital-agent-eval-v1` 的当前活动 Agent 视图为 fast-400：100 个 WorldState / 400 条表达；125 个基础 Case / 500 条 Query 用于真实 RAG、回答、延迟和成本，32 个种子 Case / 48 次调用用于工具参数精确匹配。完整 300/1200 Agent 来源已留档，不被默认评测读取。历史 1,200 条 Agent Query 已完成 PostgreSQL + UnifiedHealthGraph deterministic 集成复测；WorldState 的药箱和处方进入同一隔离事务供真实业务工具读取，结束后回滚。旧 fast-400 真实 LLM 报告因 `expected_intent` 运行时注入作废；代码已改为 Gold 只在 post-run grader 使用，并记录期望/实际意图及混淆矩阵。Docker PostgreSQL 恢复后再生成新的真实 LLM 报告；标签不足时只扩充当前统一数据集并更新 manifest/hash，不再建立平行评测集。
 
 LLM Judge 不进入运行链路，也不作为发布硬门槛。旧执行阶段和历史验收数字见 [项目执行历史](EXECUTION_HISTORY.md)，当前状态只看 [开发总路线图](DEVELOPMENT_ROADMAP.md)。
 
@@ -117,3 +123,9 @@ LLM Judge 不进入运行链路，也不作为发布硬门槛。旧执行阶段�
 ## 11. 报告解析与最终回答收口
 
 `DocumentParserService` 将文本、Markdown 表格、PDF 文本层和本地图片 OCR 分别处理并投影为统一 `ParsedDocument`。报告 API 上传后直接持久化为可读结构，不生成报告确认草稿或健康记录事件；它只整理来源信息，不输出诊断或治疗结论。`FinalAnswerQualityGate` 位于最终输出安全检查之后、冻结之前：它不调用业务工具，最多允许一次模型格式修复；无来源事实和安全失败保持 fail-closed。质量审计随既有 PostgreSQL Checkpoint 冻结，Redis 不承载事实。
+
+## 12. 患者端统一工作流接入
+
+AI 健康助手从旧 `LangGraphAgentWorkflow` 客户端链路切换为 `/api/business-tasks -> UnifiedHealthGraph -> SupervisorBusinessWorkflow`。Triage 槽位保存在权威 Checkpoint，前端根据 `triage_state.missing_slots[0]` 提交下一轮；确认与澄清均创建新 run。最终回答 Prompt 只接收用户问题、结构化症状、来源摘要和冻结 Claim；OpenAI-compatible Provider 优先使用原生目标 Pydantic JSON Schema，服务端明确拒绝该格式时在同一 Provider 内改用 `json_object + 完整 Schema 指令`，最终仍必须通过 JSON 解析、Pydantic 和输出安全检查。
+
+2026-08-25 收口：Triage 的下一槽位仍由确定性状态机决定，但问题措辞由 Model Gateway 输出 `TriageClarificationDraft`，只允许一个目标槽位且不得产生诊断或处方。确认续跑从 PostgreSQL 恢复五槽位和冻结来源，Redis 仍只是缓存。患者端 `workflow_progress` 展示真实 Router/编排结果：单领域直达领域 Agent，跨领域才展示 bounded Supervisor。最终页保留五槽位、规则紧急度、科室候选和 RAG/工具来源；结构化最终回答预算为 2048 token，Schema、来源和安全门不变。

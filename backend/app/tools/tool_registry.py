@@ -18,7 +18,7 @@ ToolHandler = Callable[[BaseModel, ToolExecutionContext], BaseModel | dict[str, 
 
 
 class ToolExecutionError(Exception):
-    """Expected handler failure normalized into a structured ToolResult."""
+    """把可预期的处理器失败统一转换为结构化 ``ToolResult``。"""
 
     def __init__(
         self,
@@ -41,7 +41,7 @@ class ToolExecutionError(Exception):
 
 
 class ToolRegistry:
-    """Deterministic tool registry contract layer."""
+    """确定性工具注册表契约层。"""
 
     def __init__(self, *, sleeper: Callable[[float], None] = sleep) -> None:
         self._specs: dict[str, ToolSpec] = {}
@@ -90,6 +90,8 @@ class ToolRegistry:
         tool_input: dict[str, Any] | BaseModel,
         execution_context: ToolExecutionContext,
     ) -> ToolResult:
+        # Tool Registry 是 Agent 访问外部世界的唯一闸门：先做角色/计划权限和
+        # Pydantic 输入校验，再执行 handler；任何成功或失败都会形成 Trace。
         started = perf_counter()
         spec = self._specs.get(tool_name)
         if spec is None:
@@ -204,7 +206,7 @@ class ToolRegistry:
                     retryable=False,
                     attempts=attempts,
                 )
-            except Exception:  # noqa: BLE001 - registry hides raw handler errors.
+            except Exception:  # noqa: BLE001
                 attempts.append(
                     ToolAttemptTrace(
                         attempt_no=attempt_no,
@@ -272,11 +274,9 @@ class ToolRegistry:
             SourceRef.model_validate(item)
             for item in output.get("source_refs", [])
         ]
-        # Database tools expose one canonical ``source_id`` because their
-        # output schemas describe the domain payload, not a second nested
-        # source-reference list.  Promote that identifier at the registry
-        # boundary so every successful evidence-producing tool contributes a
-        # traceable SourceRef to the workflow and final answer.
+        # 数据库工具只暴露一个规范 source_id，因为输出 Schema 描述的是领域数据，
+        # 而不是第二层嵌套来源列表。Registry 在边界把它提升为 SourceRef，确保每个
+        # 成功产出证据的工具都能为工作流和最终回答留下可追溯来源。
         canonical_source_id = output.get("source_id")
         if (
             not evidence_refs
