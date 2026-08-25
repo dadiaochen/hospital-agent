@@ -427,3 +427,14 @@ docker compose up -d --build backend frontend
 ```
 
 2026-08-25 结果：后端 37 条通过，患者端 11 条通过，TypeScript 和 Next.js 生产构建通过。真实浏览器使用合成症状完成 4 轮 LLM 追问、5/5 槽位、工具/RAG 来源、科室候选、确认续跑与最终建议；最终数据库状态为 `completed`，`degraded=false`，目标模型 `fallback=false`。该用例验证工程闭环，不是临床诊断测试。
+### 报告上传与解读回归
+
+```powershell
+cd backend
+..\.venv\Scripts\python.exe -m pytest tests\test_business_task_api.py tests\test_document_parser_service.py tests\test_read_api.py -q
+cd ..\frontend
+npm run typecheck
+npm test -- --run app/reports/page.test.tsx app/agent/page.test.tsx
+```
+
+浏览器验收：输入报告解读问题后必须先看到上传提示；上传 PDF/图片后必须看到结构化指标、报告参考范围、状态提示、识别原文和完整报告链接，且页面不得出现确认草稿。

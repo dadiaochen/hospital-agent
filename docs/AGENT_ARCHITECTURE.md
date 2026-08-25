@@ -116,3 +116,7 @@ Router、Planner、领域 Agent 和 Supervisor 可以使用 Model Gateway 产生
 最终回答在既有 Final Output Safety 后经过 `FinalAnswerQualityGate`。该门只检查展示完整性、确认提示和事实来源契约，不能调用工具或重规划；格式缺陷至多进行一次同 schema 的无 Tool 修复，安全失败和无来源事实直接 fail-closed。审计随 Run/Checkpoint 冻结，`EvaluatorAgent` 仍只读且发生在答案冻结之后。
 
 5A-9 的 deterministic 集成校准已验证：所有知识工具（包括 `search_safety_knowledge`）必须使用 case-scoped RAG retriever；无证据时立即 fail-closed。复杂 DAG 中一个领域失败后，只允许无依赖的只读兄弟步骤继续，确认草稿和写操作不得在失败状态创建。当前活动 fast-400 视图为 100 个 WorldState / 400 条 Query；历史 1,200 条结果仅作回溯基线，后续报告只使用 fast-400。
+
+ReportAgent 的文件门位于领域执行前：报告意图本身不构成报告证据，无 PDF/图片时固定暂停；文件解析完成后仅接收解析文本、结构化指标与 `source_document_id`。它可以检索安全解释知识并生成受约束的通俗说明，但没有确认草稿工具权限，不写健康事件，也不能把偏高/偏低解释成疾病结论。
+
+报告意图与症状主诉同时出现时属于复杂跨领域任务。Router 输出 `complex_cross_domain`，TaskPlanner 只生成一次包含 TriageAgent、ReportAgent 的冻结计划，Supervisor 根据文件门与症状槽位分阶段调度并合并结构化结果；两个领域 Agent 不直接互调。原始用户主诉保存在任务状态中，TriageAgent 仅获得从复合输入中提取的症状部分，避免“上传报告”等动作文本污染预问诊。

@@ -77,6 +77,19 @@ def test_parallel_domain_request_does_not_invent_dependency(router: Deterministi
     assert route.dependency_hints == ()
 
 
+def test_report_plus_cough_uses_planner_and_supervisor_route(
+    router: DeterministicComplexityRouter,
+) -> None:
+    route = router.route(request("帮我看一下体检报告，而且我一直在咳嗽", intent="health_record"))
+
+    assert route.route_mode == "complex_cross_domain"
+    assert route.target_role is None
+    assert route.target_roles == ("TriageAgent", "ReportAgent")
+    assert route.requires_planner is True
+    assert "咳嗽" in route.matched_signals
+    assert "体检" in route.matched_signals
+
+
 def test_urgent_symptom_is_direct_triage_route_for_fixed_safety_guard(
     router: DeterministicComplexityRouter,
 ) -> None:

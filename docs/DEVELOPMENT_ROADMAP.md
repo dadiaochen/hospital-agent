@@ -96,4 +96,8 @@
 
 5A-9 预问诊演示闭环缺陷修复完成：移除 Triage 固定追问覆盖，五槽位问题由真实 Model Gateway 受限 Schema 动态生成；患者端展示意图识别、真实路由/编排、LLM 追问、工具与 RAG 证据四阶段，并保留多轮对话、五槽位摘要、规则紧急度和科室候选。确认续跑从 PostgreSQL Checkpoint 恢复结构化槽位与冻结来源，最终回答使用 2048-token 结构化预算且不放宽校验。后端 37 条、患者端 11 条和生产构建通过；真实浏览器四轮追问、9 条来源、确认续跑及最终建议完整显示，任务 `completed`、`degraded=false`、目标模型 `fallback=false`。简单请求仍按架构由 Router 直达 TriageAgent，复杂跨领域请求才进入 Supervisor；不实现诊断、自动开方或改药。5A-9 总状态继续保持 IN PROGRESS，待防泄漏 fast-400 重跑与 Git Freeze。
 
+5A-9 报告上传与解读闭环缺陷修复完成：ReportAgent 不再把“查看体检报告”等意图文本当作报告正文；缺少文件时任务暂停为 `needs_clarification` 并要求上传 PDF/图片，上传后按用户与成员隔离解析、持久化，再从同一 PostgreSQL Checkpoint 续跑。PDF 文本层使用 `pypdf`，图片使用本地 RapidOCR；结果展示结构化指标、报告参考范围、范围内/偏高/偏低通俗解释、识别原文和来源。报告读取无外部副作用，不创建健康记录或确认草稿，不输出诊断、治疗或处方建议。后端 29 条、前端 14 条、类型检查和生产构建通过；真实浏览器使用合成体检图片完成意图识别、文件等待、OCR、3 项指标解读和原文回溯。5A-9 总状态继续保持 IN PROGRESS，待防泄漏 fast-400 重跑与 Git Freeze。
+
+5A-9 报告加症状复合任务缺陷修复完成：Router 已将“解读体检报告，同时持续咳嗽”等同时包含报告处理与症状整理的请求判为 `complex_cross_domain`；TaskPlanner 一次冻结包含 TriageAgent、ReportAgent 的 2 步有界 DAG，Supervisor 按暂停状态先调度预问诊并在文件就绪后完成报告解读。患者端可同时看到 Planner/Supervisor 路线、报告上传、真实 LLM 逐轮追问、五槽位摘要和两领域来源；原始复合主诉保持不变，TriageAgent 只接收提取后的症状主诉。安全层支持“没有呼吸困难”等明确否定表达和受控红旗筛查问句，不降低真实红旗症状的阻断要求。后端 43 条、患者端 15 条、类型检查和生产构建通过；真实浏览器使用“帮我看一下体检报告，而且我一直在咳嗽”完成复杂路由、Planner、Supervisor、图片 OCR、真实 LLM 追问和双领域结构化结果。5A-9 总状态继续保持 IN PROGRESS，待防泄漏 fast-400 重跑与 Git Freeze。
+
 5A 的详细审计、复用边界和已知限制见 [业务闭环与分层评测差距审计](implementation/FINAL_BUSINESS_GAP_AUDIT.md)。所有 synthetic 数据和单次运行报告继续只保存在被 Git 忽略的 `output/` 或 `var/`。

@@ -1,11 +1,9 @@
-"""Unified patient-facing graph with Supervisor-owned business execution.
+"""由 Supervisor 接管业务执行的统一患者端状态图。
 
-The graph keeps one stable service boundary, but the default executor is now
-``SupervisorBusinessWorkflow``.  That workflow creates fresh TriageAgent,
-MedicationAgent and ReportAgent instances for each run.  The Supervisor
-selects and executes those Agents; every database, RAG and Provider access is
-still forced through Tool Registry, while Safety and confirmation remain fixed
-governance stages.
+这张图保持稳定的 Service 边界，默认执行器是 ``SupervisorBusinessWorkflow``。
+该工作流会为每次运行创建新的 TriageAgent、MedicationAgent 和 ReportAgent，
+再由 Supervisor 选择和执行它们。数据库、RAG、模型服务访问依然必须经过
+Tool Registry，Safety 与人工确认则始终是固定的治理阶段。
 """
 
 from __future__ import annotations
@@ -91,12 +89,11 @@ _UNIFIED_NODES = (
 
 
 class UnifiedHealthGraph:
-    """Run the patient-facing task through one stable graph boundary.
+    """通过统一、稳定的状态图边界运行患者端任务。
 
-    The class intentionally keeps the same ``invoke`` and
-    ``resume_confirmation`` signatures as the previous product workflow, so
-    the service layer does not need to know which graph implementation is
-    active.  The business graph remains the owner of database and Tool calls.
+    本类刻意保持与旧产品工作流一致的 ``invoke``、``resume_confirmation``
+    方法签名，因此 Service 层无需了解当前启用哪种图实现。业务图仍然拥有
+    数据库与 Tool 调用权。
     """
 
     def __init__(
@@ -137,6 +134,8 @@ class UnifiedHealthGraph:
         human_confirmation_granted: bool = False,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        # 这是患者端正式主链的组装点：把 HTTP/Service 给出的参数变成图的初始
+        # state。TypedDict 不是数据库模型，而是一次 run 的短期工作状态。
         state = UnifiedHealthGraphState(
             operation="invoke",
             run_id=run_id,
@@ -207,6 +206,9 @@ class UnifiedHealthGraph:
 
     def _build_graph(self):
         graph = StateGraph(UnifiedHealthGraphState)
+        # 外层图只固定“请求范围守卫 -> 受监督业务执行”。Router、Planner、
+        # Supervisor 和领域 Agent 在第二个节点内部以结构化结果运行；这是当前
+        # 代码的真实形态，不能误说成它们各自都是 LangGraph 节点。
         graph.add_node("request_scope_guard", self._request_scope_guard_node)
         graph.add_node("supervised_execution", self._business_graph_node)
         graph.add_node("scope_terminal", self._scope_terminal_node)
@@ -237,6 +239,8 @@ class UnifiedHealthGraph:
         self,
         state: UnifiedHealthGraphState,
     ) -> dict[str, Any]:
+        # 统一图不自己挑选 Agent。它把状态交给 SupervisorBusinessWorkflow，
+        # 后者再让 Router/Planner/Supervisor 决定本次真正执行的领域角色。
         if state.get("operation") == "resume_confirmation":
             business_state = self.product_workflow.resume_confirmation(
                 dict(state["resume_state"]),

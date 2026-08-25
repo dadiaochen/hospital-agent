@@ -31,17 +31,32 @@ def _workflow_progress(state: dict) -> list[dict[str, object]]:
     route = route if isinstance(route, dict) else {}
     results = orchestration.get("results")
     results = results if isinstance(results, list) else []
-    roles = [
+    executed_roles = [
         str(item.get("agent_role"))
         for item in results
         if isinstance(item, dict) and item.get("agent_role")
     ]
+    plan = orchestration.get("plan")
+    plan = plan if isinstance(plan, dict) else {}
+    steps = plan.get("steps")
+    steps = steps if isinstance(steps, list) else []
+    planned_roles = [
+        str(item.get("role"))
+        for item in steps
+        if isinstance(item, dict) and item.get("role")
+    ]
+    display_roles = planned_roles or executed_roles
     route_mode = str(route.get("route_mode") or "simple_single_domain")
     intent = str(state.get("intent") or route.get("intent") or "unknown")
     model_trace = state.get("model_call_trace")
     model_trace = model_trace if isinstance(model_trace, dict) else {}
     model_ok = bool(model_trace.get("success"))
     source_count = len(state.get("source_refs", []))
+    awaiting_report = (
+        state.get("business_domain") == "health_record"
+        and state.get("status") == "needs_clarification"
+    )
+    complex_route = route_mode == "complex_cross_domain"
     return [
         {
             "stage": "intent",
@@ -52,17 +67,35 @@ def _workflow_progress(state: dict) -> list[dict[str, object]]:
         {
             "stage": "orchestration",
             "title": "任务编排与 Agent 分配",
-            "status": "completed" if roles else "running",
+            "status": "completed" if display_roles else "running",
             "detail": (
-                "复杂任务由 Supervisor 有界调度：" if route_mode == "complex_cross_domain"
-                else "简单任务由 Router 直达："
-            ) + ("、".join(roles) if roles else "等待领域 Agent"),
+                (
+                    f"TaskPlanner 已冻结 {len(planned_roles)} 步计划（{'、'.join(planned_roles)}）；"
+                    f"Supervisor 已调度 {'、'.join(executed_roles) if executed_roles else '等待中的领域 Agent'}"
+                )
+                if complex_route
+                else "简单任务由 Router 直达：" + ("、".join(executed_roles) if executed_roles else "等待领域 Agent")
+            ),
         },
         {
             "stage": "clarification",
-            "title": "真实 LLM 追问与回答生成",
+            "title": (
+                "文件上传与真实 LLM 追问"
+                if awaiting_report and complex_route
+                else "文件交互与回答生成"
+                if state.get("business_domain") == "health_record"
+                else "真实 LLM 追问与回答生成"
+            ),
             "status": "running" if state.get("status") == "needs_clarification" else ("completed" if model_ok else "pending"),
-            "detail": "已通过结构化输出契约生成" if model_ok else "等待模型生成",
+            "detail": (
+                "等待上传报告，并继续补齐预问诊信息"
+                if awaiting_report and complex_route
+                else "等待上传 PDF 或报告图片"
+                if awaiting_report
+                else "已通过结构化输出契约生成"
+                if model_ok
+                else "等待模型生成"
+            ),
         },
         {
             "stage": "evidence",
@@ -162,6 +195,8 @@ def create_business_task(
     db: DbSession,
     demo_user: DemoUser,
 ) -> BusinessTaskExecutionResponse:
+    # API 层只做“HTTP DTO -> Service”的转换。路由不直接调用 Agent、数据库
+    # 或 RAG，避免同一条业务规则散落在多个 endpoint 里。
     execution = BusinessTaskService(db, user_id=demo_user.id).create_task(
         business_domain=request.business_domain,
         member_id=request.member_id,

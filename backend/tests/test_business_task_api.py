@@ -290,6 +290,74 @@ def test_supervisor_does_not_call_unselected_agents_for_report_request(
     assert all(call["agent_role"] == "ReportAgent" for call in payload["tool_calls"])
 
 
+def test_report_and_cough_task_uses_planner_then_completes_both_domains(
+    business_client: tuple[TestClient, Session],
+) -> None:
+    client, _ = business_client
+    idempotency_key = "supervisor-report-cough-runtime-1"
+    first = client.post(
+        "/api/business-tasks",
+        json={
+            "business_domain": "health_record",
+            "member_id": FATHER_ID,
+            "user_input": "帮我看一下体检报告，而且我一直在咳嗽",
+            "input_payload": {
+                "document_type": "medical_report",
+                "analysis_only": True,
+            },
+            "idempotency_key": idempotency_key,
+        },
+    )
+
+    assert first.status_code == 201
+    first_payload = first.json()
+    orchestration = first_payload["run_trace"]["orchestration"]
+    assert orchestration["route"]["route_mode"] == "complex_cross_domain"
+    assert orchestration["used_planner"] is True
+    assert orchestration["used_supervisor"] is True
+    assert [step["role"] for step in orchestration["plan"]["steps"]] == [
+        "TriageAgent",
+        "ReportAgent",
+    ]
+    assert first_payload["status"] == "needs_clarification"
+    assert first_payload["triage_state"]["confirmed_slots"]["chief_complaint"] == "我一直在咳嗽"
+    assert first_payload["triage_state"]["missing_slots"][0] == "onset_time"
+    assert "TaskPlanner 已冻结 2 步计划" in first_payload["workflow_progress"][1]["detail"]
+    assert first_payload["workflow_progress"][2]["title"] == "文件上传与真实 LLM 追问"
+
+    completed = client.post(
+        f"/api/business-tasks/{first_payload['task']['id']}/clarify",
+        json={
+            "user_input": "已上传报告并补齐预问诊信息",
+            "input_payload": {
+                "text": "血糖: 5.6 mmol/L (3.9-6.1)",
+                "source_document_id": "report-composite-1",
+                "onset_time": "一周前",
+                "duration": "每天间歇出现",
+                "severity": "中等，影响睡眠",
+                "associated_symptoms": "偶有咳痰，没有呼吸困难",
+            },
+            "idempotency_key": idempotency_key,
+            "checkpoint_version": first_payload["checkpoint_version"],
+        },
+    )
+
+    assert completed.status_code == 200
+    payload = completed.json()
+    assert payload["status"] == "completed"
+    assert payload["need_human_confirmation"] is False
+    assert payload["triage_state"]["missing_slots"] == []
+    assert payload["triage_state"]["assessment"]["diagnosis_provided"] is False
+    roles = {
+        item["agent_role"]
+        for item in payload["run_trace"]["orchestration"]["domain_agent_results"]
+    }
+    assert roles == {"TriageAgent", "ReportAgent"}
+    assert any(call["tool_name"] == "parse_medical_document" for call in payload["tool_calls"])
+    assert any(call["tool_name"] == "hospital_list_departments" for call in payload["tool_calls"])
+    assert payload["confirmation_request"] == {}
+
+
 def test_preconsultation_uses_mock_provider_without_claiming_real_data(
     business_client: tuple[TestClient, Session],
 ) -> None:
@@ -339,10 +407,10 @@ def test_preconsultation_uses_mock_provider_without_claiming_real_data(
     assert all(ref["verified"] is False for ref in provider_refs)
 
 
-def test_health_record_task_requires_confirmation_and_preserves_member_sources(
+def test_health_record_task_returns_analysis_without_confirmation_draft(
     business_client: tuple[TestClient, Session],
 ) -> None:
-    client, session = business_client
+    client, _ = business_client
 
     response = client.post(
         "/api/business-tasks",
@@ -361,25 +429,74 @@ def test_health_record_task_requires_confirmation_and_preserves_member_sources(
 
     assert response.status_code == 201
     first = response.json()
-    assert first["status"] == "needs_confirmation"
-    assert first["confirmation_request"]["tool_name"] == "create_health_record_draft"
+    assert first["status"] == "completed"
+    assert first["need_human_confirmation"] is False
+    assert first["confirmation_request"] == {}
+    assert "create_health_record_draft" not in {
+        item["tool_name"] for item in first["tool_calls"]
+    }
+    assert "parse_medical_document" in {
+        item["tool_name"] for item in first["tool_calls"]
+    }
+    assert "不构成疾病诊断" in first["final_answer"]
     assert all(ref["member_id"] == MOTHER_ID for ref in first["source_refs"])
     assert first["model_call_trace"]["purpose"] == (
         "business_health_record_final_answer"
     )
     assert first["model_call_trace"]["effective_provider"] == "deterministic"
 
-    confirmed = client.post(
-        f"/api/business-tasks/{first['task']['id']}/confirm",
+
+
+def test_health_record_intent_waits_for_file_then_resumes_after_content(
+    business_client: tuple[TestClient, Session],
+) -> None:
+    client, _ = business_client
+    idempotency_key = "business-record-upload-1"
+    first_response = client.post(
+        "/api/business-tasks",
         json={
-            "human_confirmation_granted": True,
-            "idempotency_key": "business-record-1",
+            "business_domain": "health_record",
+            "member_id": MOTHER_ID,
+            "user_input": "请帮我解读体检报告。",
+            "input_payload": {
+                "document_type": "medical_report",
+                "analysis_only": True,
+            },
+            "idempotency_key": idempotency_key,
         },
     )
 
-    assert confirmed.status_code == 200
-    assert confirmed.json()["status"] == "completed"
-    assert session.execute(select(HealthProfile)).scalars().all()
+    assert first_response.status_code == 201
+    first = first_response.json()
+    assert first["status"] == "needs_clarification"
+    assert "上传" in first["final_answer"]
+    assert first["tool_calls"] == []
+    assert first["workflow_progress"][2]["detail"] == "等待上传 PDF 或报告图片"
+
+    resumed_response = client.post(
+        f"/api/business-tasks/{first['task']['id']}/clarify",
+        json={
+            "user_input": "已上传报告文件：体检报告.pdf",
+            "input_payload": {
+                "text": "血红蛋白：135 g/L\n空腹血糖：5.2 mmol/L",
+                "document_type": "medical_report",
+                "source_document_id": "synthetic-report-1",
+                "analysis_only": True,
+            },
+            "idempotency_key": idempotency_key,
+            "checkpoint_version": first["checkpoint_version"],
+        },
+    )
+
+    assert resumed_response.status_code == 200
+    resumed = resumed_response.json()
+    assert resumed["status"] == "completed"
+    assert resumed["need_human_confirmation"] is False
+    assert resumed["confirmation_request"] == {}
+    assert "parse_medical_document" in {
+        item["tool_name"] for item in resumed["tool_calls"]
+    }
+    assert "不构成疾病诊断" in resumed["final_answer"]
 
 
 def test_high_risk_request_is_blocked_before_business_tools(

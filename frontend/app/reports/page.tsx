@@ -11,6 +11,11 @@ import { StatusBadge } from "@/components/StatusBadge";
 import { api } from "@/lib/api/client";
 import type { ReportSummary } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
+import {
+  buildReportUploadRequest,
+  isSupportedReportFile,
+  REPORT_FILE_ACCEPT,
+} from "@/lib/reportUpload";
 import { useApiResource } from "@/lib/useApiResource";
 
 type LocalReport = {
@@ -35,6 +40,7 @@ export default function ReportsPage() {
     Record<string, LocalReport[]>
   >({});
   const [fileError, setFileError] = useState<string | null>(null);
+  const [uploadingFileName, setUploadingFileName] = useState("");
   const reportSequence = useRef(0);
 
   const localReports = selectedMemberId
@@ -52,14 +58,14 @@ export default function ReportsPage() {
     setFileError(null);
   }, [selectedMemberId]);
 
-  function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+  async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
     setFileError(null);
 
     if (!file) return;
 
-    if (!isSupportedFile(file)) {
+    if (!isSupportedReportFile(file)) {
       setFileError("请选择 PDF 或图片文件。暂不支持其他文件格式。");
       return;
     }
@@ -84,6 +90,22 @@ export default function ReportsPage() {
       ...currentReports,
       [selectedMemberId]: [report, ...(currentReports[selectedMemberId] ?? [])],
     }));
+    setUploadingFileName(file.name);
+    try {
+      const request = await buildReportUploadRequest(file);
+      await api.uploadReport(selectedMemberId, request);
+      setReportsByMember((currentReports) => ({
+        ...currentReports,
+        [selectedMemberId]: (currentReports[selectedMemberId] ?? []).filter(
+          (item) => item.id !== report.id,
+        ),
+      }));
+      remoteReports.reload();
+    } catch (uploadError) {
+      setFileError(uploadError instanceof Error ? uploadError.message : "报告上传或解析失败，请稍后重试。");
+    } finally {
+      setUploadingFileName("");
+    }
   }
 
   return (
@@ -113,13 +135,13 @@ export default function ReportsPage() {
               先选择一份报告
             </h2>
             <p className="mt-3 text-sm leading-6 text-[#64748b]">
-              选择后会显示在“最近报告”中，状态会保持为待处理。你可以继续切换家庭成员，文件不会混到其他成员的记录里。
+              选择后会立即上传并在后台解析，列表会先显示“处理中”，完成后再展示结构化指标和原文来源。你可以继续浏览或切换家庭成员，报告不会混到其他成员记录里。
             </p>
           </div>
 
           <div className="rounded-2xl bg-[#f0f8f5] px-4 py-3 text-sm leading-6 text-[#52706b]">
             {selectedMemberId
-              ? "文件仅暂存在当前页面，离开页面后不会保留。"
+              ? uploadingFileName ? `正在上传：${uploadingFileName}` : "上传后的报告会按当前家庭成员保存，并在后台解析。"
               : "请先在页面顶部选择家庭成员。"}
           </div>
         </div>
@@ -134,11 +156,11 @@ export default function ReportsPage() {
             htmlFor="report-file-input"
           >
             <input
-              accept="application/pdf,image/*,.pdf"
+              accept={REPORT_FILE_ACCEPT}
               aria-describedby="report-file-help"
               aria-label="选择报告文件"
               className="sr-only"
-              disabled={!selectedMemberId}
+              disabled={!selectedMemberId || Boolean(uploadingFileName)}
               id="report-file-input"
               onChange={handleFileChange}
               type="file"
@@ -150,7 +172,7 @@ export default function ReportsPage() {
               ↑
             </span>
             <span className="mt-4 text-sm font-bold text-[#31534f]">
-              {selectedMemberId ? "选择报告文件" : "请先选择家庭成员"}
+              {uploadingFileName ? "正在上传..." : selectedMemberId ? "选择报告文件" : "请先选择家庭成员"}
             </span>
             <span id="report-file-help" className="mt-2 text-xs leading-5 text-[#71847f]">
               {acceptedFileDescription}
@@ -228,10 +250,10 @@ function PendingFileNotice({ report }: { report: LocalReport }) {
             {report.fileName}
           </p>
           <p className="mt-2 text-xs leading-5 text-[#9a670e]">
-            文件目前仅保留在本页，尚未上传或解析。
+            文件正在上传并解析，完成后会进入报告详情。
           </p>
         </div>
-        <StatusBadge tone="warning">待处理</StatusBadge>
+        <StatusBadge tone="warning">解析中</StatusBadge>
       </div>
     </section>
   );
@@ -250,7 +272,7 @@ function LocalReportCard({ report }: { report: LocalReport }) {
             选择时间：{formatSelectedAt(report.selectedAt)}
           </p>
         </div>
-        <StatusBadge tone="warning">待处理</StatusBadge>
+        <StatusBadge tone="warning">解析中</StatusBadge>
       </div>
     </article>
   );
@@ -311,14 +333,6 @@ function readableReportStatus(status: ReportSummary["status"]) {
     default:
       return "待处理";
   }
-}
-
-function isSupportedFile(file: File) {
-  return (
-    file.type === "application/pdf" ||
-    file.type.startsWith("image/") ||
-    /\.(pdf|gif|jpe?g|png|webp|heic|heif)$/i.test(file.name)
-  );
 }
 
 function formatFileSize(bytes: number) {

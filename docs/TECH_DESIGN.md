@@ -97,6 +97,10 @@ RAG 使用 FastEmbed、PostgreSQL pgvector HNSW 和关键词并行召回，经 R
 
 任务表中的首次 `user_input` 是不可变主诉；澄清轮输入保存在当前 run 的 `clarification_input` 语义中，并只合并到目标槽位。安全检查使用首次主诉、当前轮和累计槽位构造最小安全视图。预问诊 Provider 的结构化结果在确认请求边界序列化为 JSON 字符串，以满足本地确认草稿的 `draft_content` 契约。
 
+报告任务使用同一暂停/续跑能力，但缺失项是文件而非问诊槽位：首次识别 `health_record` 后不把用户意图文本传给解析器；无文件时返回 `needs_clarification`，前端上传到成员隔离的报告 API，读取冻结解析结果后以 `source_document_id` 恢复任务。ReportAgent 仅消费解析文本和来源，禁止调用确认草稿工具。指标解释只比较报告原值与报告自带参考范围。
+
+复合报告任务在复杂度路由阶段同时识别报告域和症状域，生成一次性冻结的两步 DAG。工作流从复合句中提取症状子句作为 Triage 角色最小视图，原始输入仍保留在 Task Checkpoint；报告文件与预问诊槽位可以分轮补充，每次续跑都以 PostgreSQL checkpoint version 做乐观并发控制。最终 reducer 按 `step_id` 合并两个领域结果和来源。
+
 ## 8. Agent 安全与人工确认
 
 固定治理链包含请求入口、动作执行前和最终回答前三层检查。诊断、停药、加量、减量、换药、严重症状、越权成员查询和跳过确认会触发阻断或转人工。

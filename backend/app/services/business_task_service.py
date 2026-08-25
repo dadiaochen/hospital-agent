@@ -1,8 +1,7 @@
-"""Application service for the 4B business-task runtime.
+"""业务任务运行时的应用服务。
 
-The service owns the task lifecycle and persistence boundary.  API routes do not
-invoke the graph or write runtime trace rows directly, while the graph does not
-need to know how its state is persisted.
+本服务负责任务生命周期与持久化边界：API 路由不直接调用状态图或写入运行 Trace；
+状态图也不需要知道自身状态最终如何落库。
 """
 
 from __future__ import annotations
@@ -41,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class BusinessTaskExecution:
-    """A service result containing the persisted task and graph state."""
+    """包含已持久化任务与状态图结果的 Service 返回对象。"""
 
     task: BusinessTask
     run: AgentRun | None
@@ -55,7 +54,7 @@ class BusinessTaskExecution:
 
 
 class BusinessTaskService:
-    """Coordinate a business task without leaking ORM details into the API."""
+    """协调业务任务，并避免把 ORM 细节泄漏到 API 层。"""
 
     def __init__(
         self,
@@ -80,8 +79,10 @@ class BusinessTaskService:
         thread_id: str | None = None,
         human_confirmation_granted: bool = False,
     ) -> BusinessTaskExecution:
-        """Create and execute a task, or replay the same idempotent request."""
+        """创建并执行任务，或重放相同的幂等请求。"""
 
+        # 先在权威业务数据中确认 member 属于当前 user；后续所有 Agent、Tool 和
+        # SourceRef 都继承这个 member_id，不能由模型或前端在运行中改写。
         self._get_member(member_id)
         payload = input_payload or {}
         request_fingerprint = self._fingerprint(
@@ -143,6 +144,8 @@ class BusinessTaskService:
         self.db.add(run)
         workflow: UnifiedHealthGraph | None = None
         try:
+            # Service 只负责事务和持久化；实际“路由 -> 编排 -> 领域 Agent”的
+            # 工作交给统一图。这样确认续跑也可以复用同一条业务入口。
             workflow = UnifiedHealthGraph(self.db)
             self.db.flush()
             state = workflow.invoke(
@@ -157,6 +160,8 @@ class BusinessTaskService:
                 human_confirmation_granted=human_confirmation_granted,
                 idempotency_key=idempotency_key,
             )
+            # 图返回的是冻结的结构化 state。这里把可审计 Trace、来源、最终回答
+            # 和 Checkpoint 一次性写入同一事务，避免页面读到半完成结果。
             checkpoint = self._persist_state(task, run, state)
             self.db.commit()
             self.db.refresh(task)
@@ -185,7 +190,7 @@ class BusinessTaskService:
                 message="business task persistence failed",
                 details=[{"type": exc.__class__.__name__}],
             ) from exc
-        except Exception as exc:  # pragma: no cover - defensive production boundary
+        except Exception as exc:  # pragma: no cover
             self.db.rollback()
             self.db.add_all([task, run])
             self._mark_failed(task, run, exc)
@@ -209,11 +214,10 @@ class BusinessTaskService:
         checkpoint_version: int | None = None,
         confirmation_version: int | None = None,
     ) -> BusinessTaskExecution:
-        """Resume a confirmation-gated task after explicit user confirmation."""
+        """在用户明确确认后，继续执行被确认门控的任务。"""
 
-        # PostgreSQL serializes this row while the continuation is decided.
-        # SQLite ignores FOR UPDATE, but the same status checks remain useful
-        # in local tests and development.
+        # PostgreSQL 会在决定续跑前锁住该任务行。SQLite 忽略 FOR UPDATE，
+        # 但同样的状态校验仍能保护本地测试和开发环境。
         task = self._get_task(task_id, for_update=True)
         if task.idempotency_key != idempotency_key:
             raise ApiError(
@@ -342,7 +346,7 @@ class BusinessTaskService:
                 message="business task confirmation persistence failed",
                 details=[{"type": exc.__class__.__name__}],
             ) from exc
-        except Exception as exc:  # pragma: no cover - defensive production boundary
+        except Exception as exc:  # pragma: no cover
             self.db.rollback()
             self._mark_failed(task, run, exc)
             self.db.commit()
@@ -366,7 +370,7 @@ class BusinessTaskService:
         idempotency_key: str,
         checkpoint_version: int,
     ) -> BusinessTaskExecution:
-        """Resume a paused Triage task with explicitly supplied slot values."""
+        """用用户明确补充的槽位值，恢复暂停中的 Triage 任务。"""
 
         task = self._get_task(task_id, for_update=True)
         if task.idempotency_key != idempotency_key:
@@ -488,7 +492,7 @@ class BusinessTaskService:
         return self._get_task(task_id)
 
     def get_execution(self, task_id: str) -> BusinessTaskExecution:
-        """Return the latest frozen execution artifacts for a task."""
+        """返回某个任务最新冻结的执行产物。"""
 
         return self._replay(self._get_task(task_id))
 
@@ -948,7 +952,7 @@ class BusinessTaskService:
 
     @classmethod
     def _freeze_runtime_state(cls, value: Any) -> Any:
-        """Drop working-only context before storing a run artifact."""
+        """写入运行产物前，删除仅属于工作过程的上下文。"""
 
         forbidden = {
             "raw_conversation",

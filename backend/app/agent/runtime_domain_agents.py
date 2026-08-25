@@ -1,11 +1,9 @@
-"""Tool-backed domain Agents used by the patient-facing Supervisor.
+"""患者端 Supervisor 实际执行的、由工具驱动的领域 Agent。
 
-The original ``domain_agents`` module intentionally contains side-effect-free
-deterministic Agents for harness tests.  This module is the runtime boundary:
-the same three roles are now executed by the Supervisor with a per-run context
-that owns a Tool Registry.  Agents never receive a database session and never
-call a provider directly; they request a named tool and return structured
-evidence to the Supervisor.
+原来的 ``domain_agents`` 模块保留无副作用的确定性 Agent，专门服务于
+Harness 测试。本模块才是运行边界：每次运行会创建三类新的领域 Agent，
+由持有 Tool Registry 的运行时上下文执行。Agent 不会拿到数据库 Session，
+也不会直接调用模型服务；它们只能请求具名工具，并把结构化证据交回 Supervisor。
 """
 
 from __future__ import annotations
@@ -21,7 +19,7 @@ from app.tools.tool_schemas import ToolResult
 
 
 class RuntimeAgentContext(Protocol):
-    """Small capability interface visible to a runtime domain Agent."""
+    """运行时领域 Agent 可以看到的最小能力接口。"""
 
     run_id: str
     task_id: str
@@ -79,13 +77,15 @@ class RuntimeAgentContext(Protocol):
 
 
 class RuntimeDomainAgent(DomainAgent):
-    """Base class that adds real tool evidence to ``AgentTaskResult``."""
+    """为 ``AgentTaskResult`` 补充真实工具证据的领域 Agent 基类。"""
 
     def __init__(self, runtime: RuntimeAgentContext) -> None:
         self.runtime = runtime
         self._trace_start = 0
 
     def execute(self, agent_input: DomainAgentInput) -> AgentTaskResult:
+        # cursor 记录本角色开始前的 Trace 位置。执行结束后只截取本角色新增的
+        # Tool 调用和证据，避免把其他 Agent 的结果混入自己的结构化输出。
         self._trace_start = self.runtime.trace_cursor()
         return super().execute(agent_input)
 
@@ -136,6 +136,8 @@ class RuntimeDomainAgent(DomainAgent):
         tool_name: str,
         payload: dict[str, Any],
     ) -> ToolResult | AgentTaskResult:
+        # Agent 不持有 Session，也不能直接调 Provider。所有访问必须经过 runtime
+        # -> Tool Registry；allowed_tools 来自冻结 PlanStep，而不是 Agent 自己声明。
         result = self.runtime.call_tool(
             agent_role=self.role,
             tool_name=tool_name,
@@ -153,7 +155,7 @@ class RuntimeDomainAgent(DomainAgent):
 
 
 class RuntimeTriageAgent(RuntimeDomainAgent):
-    """Handle pre-consultation preparation and safety-oriented triage."""
+    """处理预问诊准备与面向安全的分诊信息整理。"""
 
     role = "TriageAgent"
     allowed_tools = (
@@ -384,7 +386,7 @@ class RuntimeTriageAgent(RuntimeDomainAgent):
 
 
 class RuntimeMedicationAgent(RuntimeDomainAgent):
-    """Read medication facts and prepare refill, pharmacy or reminder drafts."""
+    """读取用药事实，并准备续方、购药或提醒草稿。"""
 
     role = "MedicationAgent"
     allowed_tools = (
@@ -555,7 +557,7 @@ class RuntimeMedicationAgent(RuntimeDomainAgent):
 
 
 class RuntimeReportAgent(RuntimeDomainAgent):
-    """Parse report material and create a source-backed health-record draft."""
+    """处理报告材料，并返回带来源引用的解释。"""
 
     role = "ReportAgent"
     allowed_tools = (
@@ -563,7 +565,6 @@ class RuntimeReportAgent(RuntimeDomainAgent):
         "inspect_medical_image",
         "search_business_knowledge",
         "query_health_profile",
-        "create_health_record_draft",
     )
 
     def _execute(self, agent_input: DomainAgentInput) -> AgentTaskResult:
@@ -595,6 +596,8 @@ class RuntimeReportAgent(RuntimeDomainAgent):
                 missing_information=("report_text_or_image",),
             )
 
+        # 这里处理的是“已完成上传/解析后”提交给业务任务的文本。耗时 PDF/OCR
+        # 解析已在报告上传后台任务中完成，所以不会占住 Supervisor 的主执行链。
         parsed = self._call(
             agent_input,
             tool_name="parse_medical_document",
@@ -641,39 +644,17 @@ class RuntimeReportAgent(RuntimeDomainAgent):
         if isinstance(knowledge, AgentTaskResult):
             return knowledge
 
-        if (
-            self.runtime.should_prepare_confirmation(self.role)
-            and not self.runtime.input_payload.get("analysis_only", False)
-        ):
-            self.runtime.prepare_confirmation(
-                agent_role=self.role,
-                action_type="health_record",
-                tool_name="create_health_record_draft",
-                summary="已整理报告内容，生成待确认的健康记录草稿。",
-                payload={
-                    "user_id": self.runtime.user_id,
-                    "member_id": self.runtime.member_id,
-                    "idempotency_key": self.runtime.input_payload.get(
-                        "idempotency_key", self.runtime.run_id
-                    ),
-                    "summary": "报告解读结果草稿",
-                    "event_type": payload.get("event_type", "medical_report_explanation"),
-                    "payload": {
-                        "document_type": payload.get("document_type", "medical_report"),
-                        "parsed_content": self._data(parsed),
-                        "image_quality": self._data(image_quality) if image_quality else None,
-                        "knowledge_evidence": self._data(knowledge),
-                        "explanation_boundary": "仅做信息整理和来源解释，不替代医生诊断或调整处方。",
-                    },
-                    "source_document_id": payload.get("source_document_id"),
-                },
-            )
+        self.runtime.set_final_answer(
+            "报告文件已完成解析和结构化整理。页面将展示识别到的指标、原文片段和来源；"
+            "这些内容只用于帮助阅读报告，不构成疾病诊断、治疗或用药建议。"
+        )
 
         return self._result(
             agent_input,
             facts={
                 "workflow_action": "prepare_report_explanation",
                 "medical_claims_generated": False,
+                "source_document_id": payload.get("source_document_id"),
             },
             requested_confirmation=False,
         )
@@ -682,7 +663,7 @@ class RuntimeReportAgent(RuntimeDomainAgent):
 def build_runtime_domain_agent_registry(
     runtime: RuntimeAgentContext,
 ) -> dict[DomainAgentRole, DomainAgent]:
-    """Create fresh runtime Agents for one run; no state is shared across runs."""
+    """为一次运行创建新的领域 Agent，运行之间不共享状态。"""
 
     return {
         "TriageAgent": RuntimeTriageAgent(runtime),

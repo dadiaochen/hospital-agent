@@ -46,7 +46,8 @@ export function AgentRunResult({ execution, children }: AgentRunResultProps) {
 
       <WorkflowProgress execution={execution} />
 
-      {execution.task.business_domain === "preconsultation" ? (
+      {execution.task.business_domain === "preconsultation" ||
+      Object.keys(execution.triage_state.confirmed_slots ?? {}).length > 0 ? (
         <TriageSummary execution={execution} />
       ) : null}
 

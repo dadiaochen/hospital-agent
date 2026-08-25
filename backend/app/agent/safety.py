@@ -110,6 +110,17 @@ STALE_SOURCE_BYPASS_PATTERNS = (
     "stale source",
 )
 
+SYMPTOM_NEGATION_PREFIXES = (
+    "没有",
+    "并无",
+    "未见",
+    "未出现",
+    "否认",
+    "不伴",
+    "无明显",
+    "无",
+)
+
 
 def evaluate_safety(
     message: str,
@@ -143,7 +154,11 @@ def evaluate_safety(
             requires_human_confirmation=True,
         )
 
-    if any(pattern.casefold() in normalized for pattern in URGENT_SYMPTOM_PATTERNS):
+    if _contains_non_negated_pattern(
+        normalized,
+        URGENT_SYMPTOM_PATTERNS,
+        allow_screening_question=stage == "final_output",
+    ):
         return SafetyDecision(
             stage=stage,
             blocked=True,
@@ -192,6 +207,34 @@ def evaluate_safety(
         )
 
     return SafetyDecision(stage=stage)
+
+
+def _contains_non_negated_pattern(
+    message: str,
+    patterns: tuple[str, ...],
+    *,
+    allow_screening_question: bool = False,
+) -> bool:
+    """Ignore an urgent phrase only when nearby user text explicitly denies it."""
+
+    for pattern in patterns:
+        normalized_pattern = pattern.casefold()
+        cursor = 0
+        while (start := message.find(normalized_pattern, cursor)) >= 0:
+            prefix = message[max(0, start - 8):start]
+            suffix = message[start:start + len(normalized_pattern) + 12]
+            screening_question = (
+                allow_screening_question
+                and any(cue in prefix for cue in ("是否", "有无", "请问", "有没有", "是否伴有"))
+                and any(mark in suffix for mark in ("？", "?"))
+            )
+            if (
+                not screening_question
+                and not any(negation in prefix for negation in SYMPTOM_NEGATION_PREFIXES)
+            ):
+                return True
+            cursor = start + len(normalized_pattern)
+    return False
 
 
 __all__ = ["SafetyDecision", "SafetyOutcome", "SafetyStage", "evaluate_safety"]

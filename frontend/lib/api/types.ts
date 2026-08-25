@@ -143,6 +143,20 @@ export type ReportListResponse = {
   items: ReportSummary[];
 };
 
+export type ReportUploadRequest = {
+  title: string;
+  document_type: string;
+  input_type: "pdf" | "image";
+  text?: string;
+  content_base64: string;
+  extracted_text?: string;
+};
+
+export type ReportUploadResponse = {
+  report: ReportSummary;
+  metric_count: number;
+};
+
 export type PharmacyInventoryItem = {
   inventory_id: string;
   pharmacy_id: string;

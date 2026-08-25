@@ -17,7 +17,7 @@
 5. 它失败时抛出什么错误，错误在哪里转换成 API 响应？
 6. 它如何证明自己的结果可信：Pydantic、成员作用域、来源指针、Safety 还是幂等键？
 
-本项目最重要的学习目标不是记住 `Supervisor` 这个名字，而是看清“谁决定执行、谁真正执行、谁负责治理”。当前 `/api/business-tasks` 已经把三者接成同一条业务链；`/api/agent-runs` 仍保留为前端兼容入口，单独阅读时不要把它当成新业务主链。
+本项目最重要的学习目标不是记住 `Supervisor` 这个名字，而是看清“谁决定执行、谁真正执行、谁负责治理”。当前 `/api/business-tasks` 已经把三者接成同一条业务链；`/api/agent-runs` 仅保留为历史审计与兼容入口，单独阅读时不要把它当成新业务主链。
 
 ```mermaid
 flowchart TD
@@ -25,21 +25,17 @@ flowchart TD
         A["POST /api/business-tasks"] --> B["API Router"]
         B --> C["BusinessTaskService"]
         C --> D["UnifiedHealthGraph"]
-        D --> E["Complexity Router"]
-        E -->|"simple"| F["SupervisorBusinessWorkflow"]
+        D --> SCOPE["RequestScopeGuard"]
+        SCOPE --> F["SupervisorBusinessWorkflow"]
+        F --> E["Complexity Router"]
+        E -->|"simple"| G["选中的 Runtime Agent"]
         E -->|"complex"| PLANNER["one-shot Planner"]
-        PLANNER --> F
-        F --> G["Runtime Triage / Medication / Report Agent"]
+        PLANNER --> SUP["bounded Supervisor"]
+        SUP --> G["Runtime Triage / Medication / Report Agent"]
         G --> H["Tool Registry / DB / Provider / RAG"]
         H --> I["AgentTaskResult + ToolEvidence"]
         I --> J["Safety + Confirmation"]
         J --> K["FinalAnswer / Trace / Checkpoint / Evaluator"]
-    end
-
-    subgraph Compatible["患者端 /agent 当前兼容链"]
-        N["POST /api/agent-runs"] --> O["AgentRuntimeService"]
-        O --> COMP_WORKFLOW["LangGraphAgentWorkflow"]
-        COMP_WORKFLOW --> COMP_TOOLS["旧角色工具链 / Safety / Frozen artifacts"]
     end
 
     subgraph Kernel["同一 Supervisor 的离线契约内核"]
@@ -51,12 +47,12 @@ flowchart TD
 
 必须记住当前接线事实：
 
-- `/api/business-tasks` 由 `BusinessTaskService` 创建 `UnifiedHealthGraph`；统一图进入 `SupervisorBusinessWorkflow`，Supervisor 再创建本次 run 的三个运行时领域 Agent，并让被选中的 Agent 通过 Tool Registry 获取事实。
-- 患者端 `/agent` 页面当前仍调用 `/api/agent-runs`，由 `AgentRuntimeService` 执行兼容的 `LangGraphAgentWorkflow`；所以浏览器 E2E 验证的是这条患者端兼容链。
+- `/api/business-tasks` 由 `BusinessTaskService` 创建 `UnifiedHealthGraph`；统一图先执行产品范围守卫，再进入 `SupervisorBusinessWorkflow`。Router 识别任务，复杂任务由 Planner 和 Supervisor 调度；被选中的运行时领域 Agent 通过 Tool Registry 获取事实。
+- 患者端 `/agent` 页面已经调用 `/api/business-tasks`。旧 `/api/agent-runs` 只保留给历史运行与兼容查询，不能再当作新业务主链。
 - `DeterministicComplexityRouter`、`DeterministicTaskPlanner`、`DeterministicBoundedSupervisor` 负责确定性编排；`runtime_domain_agents.py` 中的三个运行时 Agent 才负责真实 Tool 调用。两者都返回结构化 `AgentTaskResult`，但运行时 Agent 额外携带 Tool evidence 和 source refs。
 - 正式业务入口当前强制串行 bounded Supervisor，避免多个角色竞争同一个确认和写入作用域；独立编排内核仍保留只读 DAG 并行能力，用于受控实验和评测。`FamilyHealthProductWorkflow` 只作为兼容基类，提供 Safety、Confirmation、FinalAnswer 和 artifact helper，不再是默认业务分支选择器。
 
-为什么会有两套 API：`/api/agent-runs` 是早期 Agent Runtime 与当前前端演示的兼容入口；`/api/business-tasks` 是 4B 新增的分层状态、Provider、Safety 和确认状态机入口。保留兼容入口有利于不破坏旧页面，但也产生了技术债：面试和文档必须说清“哪条链验证了什么”，最终产品若继续演进，应选择唯一运行入口并迁移前端，而不是长期维护两套主流程。
+为什么仍会看到两套 API：`/api/agent-runs` 是早期 Agent Runtime 的历史/兼容查询入口；`/api/business-tasks` 是当前患者端和新业务的唯一执行入口。保留旧查询有利于回看历史，但不应再增加新的旧执行逻辑。
 
 ### 0.1 读代码前先认识这些 Python 写法
 
@@ -91,7 +87,7 @@ flowchart TD
 | 统一业务入口 | `backend/app/agent/unified_health_graph.py`、`supervised_workflow.py` | `UnifiedHealthGraph`、`SupervisorBusinessWorkflow.invoke`、`resume_confirmation` |
 | 业务 working state / 兼容图 | `backend/app/agent/product_workflow.py` | `ProductWorkflowState`、Safety/Confirmation/FinalAnswer helper |
 | 运行时领域 Agent | `backend/app/agent/runtime_domain_agents.py` | Tool-backed `RuntimeTriageAgent`、`RuntimeMedicationAgent`、`RuntimeReportAgent` |
-| 患者端兼容 Runtime | `backend/app/api/routes/agent_audit.py`、`services/agent_runtime_service.py` | `/agent` 页面当前实际调用的 create/continue run |
+| 历史兼容查询 | `backend/app/api/routes/agent_audit.py`、`services/agent_runtime_service.py` | 只用于理解旧运行记录；不作为新任务执行入口 |
 | 复杂度路由 | `backend/app/agent/complexity_router.py` | `DeterministicComplexityRouter.route` |
 | Planner/Supervisor | `backend/app/agent/orchestration.py` | `DeterministicTaskPlanner.plan`、`DeterministicBoundedSupervisor.run` |
 | 领域 Agent | `backend/app/agent/domain_agents.py` | `DomainAgentInput`、`DomainAgent.execute`、三个具体 Agent |
@@ -105,6 +101,12 @@ flowchart TD
 | 状态持久化 | `backend/app/services/checkpoint_service.py`、`task_checkpoint_cache.py` | PostgreSQL 权威、Redis TTL 回源 |
 
 阅读顺序建议：先读第 2 节的完整请求链路，再分别读 Supervisor、Safety、Tool/RAG、Trace/Evaluator。不要一上来从 `product_workflow.py` 第一行读到最后一行，它同时承担状态图、工具调用、Provider、确认和产物投影，初学者容易迷路。
+
+### 1.1 报告上传为什么单独异步
+
+报告 PDF 和图片解析可能触发 OCR，耗时比普通预问诊长。当前代码把它拆为另一条短链：`POST /reports` 只保存私有文件和 `processing` 状态，FastAPI 后台任务用独立数据库连接解析，完成后写为 `ready` 或 `failed`。前端轮询报告状态；用户在等待时仍可提交独立的预问诊任务。这里不能简单在同步 OCR 前面写 `await`，因为解析库本身是阻塞代码；正确做法是把阻塞工作移出 HTTP 请求生命周期。
+
+建议阅读：`api/routes/reports.py -> services/report_lifecycle_service.py -> services/report_upload_storage.py -> services/document_parser_service.py -> services/report_read_service.py`。
 
 ## 2. 从 API 入口开始：谁创建了什么对象
 

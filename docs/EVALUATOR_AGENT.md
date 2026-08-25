@@ -72,6 +72,8 @@ LLM Judge 只允许作为离线辅助分析，不能替代来源、权限、成�
 
 5A-9 的 deterministic 差异校准已完成：Gold 过时项包括阻断与用户确认混用、失败后仍要求下游动作工具，以及跨域故障后独立只读分支的旧期望；实现错误项包括空知识结果未 fail-closed、case-scoped RAG 未接入 `search_safety_knowledge`，以及 Supervisor 过早终止独立兄弟步骤。旧真实 LLM fast-400 报告因 `expected_intent` 运行时注入作废；2026-08-14 已移除注入、补充 Gold/实际意图和混淆矩阵，待 Docker PostgreSQL 恢复后重跑。本数据集不设人工逐条审核门；新报告生成后，最终回答正确率仍只表示合成业务 Gold 下的工程正确率，不是临床准确率。
 
+报告上传闭环新增运行契约：缺文件时应为 `needs_clarification`、无工具调用、无确认草稿；上传续跑后应为 `completed`，且 `parse_medical_document`、成员报告来源、结构化指标和安全声明齐全。该回归只验证工程流程，不评价临床诊断准确率。
+
 ## 5. 指标解释
 
 - Recall@K 只表示期望来源是否进入前 K 个结果。

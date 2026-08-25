@@ -234,6 +234,143 @@ describe("AgentPage", () => {
     expect(screen.getByText("全科/综合门诊")).toBeTruthy();
     expect(screen.getByText("该结果来自规则与证据整理，不代表疾病诊断。")).toBeTruthy();
   });
+
+  it("shows Planner, Supervisor, report upload, and triage for a report-plus-symptom task", async () => {
+    const execution = makeBusinessExecution({
+      waitingForConfirmation: false,
+      finalAnswer: "这些不适最早大约从什么时候开始？",
+    });
+    execution.status = "needs_clarification";
+    execution.task.status = "needs_clarification";
+    execution.task.business_domain = "health_record";
+    execution.need_human_confirmation = false;
+    execution.confirmation_request = {};
+    execution.triage_state = {
+      confirmed_slots: { chief_complaint: "我一直在咳嗽" },
+      missing_slots: ["onset_time", "duration", "severity", "associated_symptoms"],
+    };
+    execution.workflow_progress = [
+      { stage: "intent", title: "意图识别", status: "completed", detail: "识别为 health_record，路由模式 complex_cross_domain" },
+      { stage: "orchestration", title: "任务编排与 Agent 分配", status: "completed", detail: "TaskPlanner 已冻结 2 步计划（TriageAgent、ReportAgent）；Supervisor 已调度 TriageAgent" },
+      { stage: "clarification", title: "文件上传与真实 LLM 追问", status: "running", detail: "等待上传报告，并继续补齐预问诊信息" },
+      { stage: "evidence", title: "工具与 RAG 证据", status: "pending", detail: "补齐问诊信息后检索" },
+    ];
+    vi.stubGlobal("fetch", runtimeFetch(execution));
+    renderPage();
+
+    await submitPrompt("帮我看一下体检报告，而且我一直在咳嗽");
+
+    expect(await screen.findByText(/路由模式 complex_cross_domain/)).toBeTruthy();
+    expect(screen.getByText(/TaskPlanner 已冻结 2 步计划/)).toBeTruthy();
+    expect(screen.getByText(/Supervisor 已调度 TriageAgent/)).toBeTruthy();
+    expect(screen.getByText("文件上传与真实 LLM 追问")).toBeTruthy();
+    expect(screen.getByText("请上传需要解读的报告")).toBeTruthy();
+    expect(screen.getByText("预问诊追问")).toBeTruthy();
+    expect(screen.getAllByText("这些不适最早大约从什么时候开始？").length).toBeGreaterThan(0);
+    expect(screen.getByText("已收集的预问诊信息")).toBeTruthy();
+    expect(screen.getByText("我一直在咳嗽")).toBeTruthy();
+  });
+
+  it("waits for a report file, uploads it, and shows parsed metrics without a draft confirmation", async () => {
+    const awaiting = makeBusinessExecution({
+      waitingForConfirmation: false,
+      finalAnswer: "请上传需要解读的 PDF 或报告图片，收到文件后再开始解析。",
+    });
+    awaiting.status = "needs_clarification";
+    awaiting.task.business_domain = "health_record";
+    awaiting.task.status = "needs_clarification";
+    awaiting.need_human_confirmation = false;
+    awaiting.confirmation_request = {};
+    awaiting.triage_state = {};
+    awaiting.workflow_progress[2] = {
+      stage: "clarification",
+      title: "文件交互与回答生成",
+      status: "running",
+      detail: "等待上传 PDF 或报告图片",
+    };
+
+    const completed = makeBusinessExecution({
+      status: "completed",
+      waitingForConfirmation: false,
+      finalAnswer: "报告文件已完成解析和结构化整理，不构成疾病诊断。",
+    });
+    completed.task.business_domain = "health_record";
+    completed.need_human_confirmation = false;
+    completed.confirmation_request = {};
+
+    const report = {
+      id: "report-upload-1",
+      member_id: "member-father",
+      title: "体检报告.pdf",
+      document_type: "medical_report",
+      status: "ready",
+      reported_at: null,
+      updated_at: "2026-08-25T01:00:00Z",
+      document_version: "1.0",
+      source_name: "medical_documents",
+      metric_count: 1,
+    };
+    const detail = {
+      report,
+      summary: { text: "报告已解析为可查看的结构化指标。", disclaimer: "这是信息整理，不是诊断或治疗建议。" },
+      metrics: [{
+        id: "metric-1",
+        name: "血红蛋白",
+        value: "135",
+        unit: "g/L",
+        reference_range: { low: 120, high: 160, display_text: "120-160" },
+        interpretation_status: "within_range",
+        trend: "unknown",
+        measured_at: null,
+        explanation: "指标来自上传报告的结构化整理，需结合原始报告和专业人员意见。",
+        source_ref: "source-report-upload-1",
+      }],
+      sections: [{ id: "section-1", title: "报告内容", content: "血红蛋白：135 g/L", source_ref: "source-report-upload-1" }],
+      sources: [{ id: "source-report-upload-1", source_type: "medical_report", display_name: "体检报告.pdf", document_version: "1.0", page_number: 1, excerpt: "血红蛋白：135 g/L", verified: true }],
+      safety: { requires_professional_review: true, notice: "请结合原始报告咨询专业人员。" },
+    };
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      if (url.endsWith("/api/family-members")) return Promise.resolve(jsonResponse({ items: testMembers }));
+      if (url.endsWith("/api/business-tasks") && init?.method === "POST") return Promise.resolve(jsonResponse(awaiting, 201));
+      if (url.endsWith("/api/family-members/member-father/reports") && init?.method === "POST") {
+        return Promise.resolve(jsonResponse({ report, metric_count: 1 }, 201));
+      }
+      if (url.endsWith("/api/family-members/member-father/reports/report-upload-1")) {
+        return Promise.resolve(jsonResponse(detail));
+      }
+      if (url.endsWith(`/api/business-tasks/${awaiting.task.id}/clarify`) && init?.method === "POST") {
+        return Promise.resolve(jsonResponse(completed));
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderPage();
+
+    await submitPrompt("请帮我解读这份体检报告。");
+    expect(await screen.findByText("请上传需要解读的报告")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "确认并继续" })).toBeNull();
+
+    const file = new File(["%PDF synthetic"], "体检报告.pdf", { type: "application/pdf" });
+    Object.defineProperty(file, "arrayBuffer", {
+      value: async () => new TextEncoder().encode("%PDF synthetic").buffer,
+    });
+    await userEvent.upload(screen.getByLabelText("上传待解读报告"), file);
+
+    expect(await screen.findByText("结构化解读")).toBeTruthy();
+    expect(screen.getByText("血红蛋白")).toBeTruthy();
+    expect(screen.getByText("范围内")).toBeTruthy();
+    expect(screen.getByText("报告参考范围：120-160")).toBeTruthy();
+    expect(screen.getByText("135 g/L")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "查看完整报告" }).getAttribute("href")).toBe("/reports/report-upload-1");
+    expect(screen.queryByRole("button", { name: "确认并继续" })).toBeNull();
+
+    const initialBody = JSON.parse(String((fetchMock.mock.calls.find(([input, init]) =>
+      requestUrl(input).endsWith("/api/business-tasks") && (init as RequestInit | undefined)?.method === "POST",
+    )?.[1] as RequestInit).body));
+    expect(initialBody.input_payload).toEqual({ document_type: "medical_report", analysis_only: true });
+  });
 });
 
 function renderPage() {

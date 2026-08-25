@@ -308,6 +308,8 @@ def _knowledge_handler(retriever: Retriever):
         context: ToolExecutionContext,
     ) -> dict[str, Any]:
         tool_input = cast(KnowledgeSearchInput, raw_input)
+        # Tool 把 RAG 结果转换成统一的 Tool 输出：领域 Agent 只需要 source_refs，
+        # 不需要知道 BM25、向量库或 RRF 的具体实现。
         result = retriever.retrieve(
             RetrievalRequest(
                 query=tool_input.query,

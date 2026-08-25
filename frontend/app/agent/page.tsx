@@ -1,14 +1,20 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import type { ChangeEvent, FormEvent } from "react";
+import Link from "next/link";
 
 import { AgentRunResult } from "@/components/AgentRunResult";
 import { PageHeader } from "@/components/PageHeader";
 import { useMember } from "@/components/providers/MemberProvider";
 import { api } from "@/lib/api/client";
-import type { BusinessDomain, BusinessTaskExecution } from "@/lib/api/types";
+import type { BusinessDomain, BusinessTaskExecution, ReportDetail } from "@/lib/api/types";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import {
+  buildReportUploadRequest,
+  REPORT_FILE_ACCEPT,
+  reportTextForAgent,
+} from "@/lib/reportUpload";
 
 const QUICK_PROMPTS = [
   { label: "用药与续方", text: "家人的药快吃完了，帮我整理续方需要准备的信息。" },
@@ -17,6 +23,16 @@ const QUICK_PROMPTS = [
   { label: "健康记录", text: "帮我把最近的家庭健康情况整理成一份记录。" },
 ] as const;
 
+type PendingReportUpload = {
+  taskId: string;
+  taskKey: string;
+  checkpointVersion: number;
+  memberId: string;
+  reportId: string;
+  documentType: string;
+  fileName: string;
+};
+
 export default function AgentPage() {
   const { selectedMemberId, selectedMember } = useMember();
   const [userInput, setUserInput] = useState("");
@@ -24,6 +40,9 @@ export default function AgentPage() {
   const [execution, setExecution] = useState<BusinessTaskExecution | null>(null);
   const [clarificationInput, setClarificationInput] = useState("");
   const [clarificationTurns, setClarificationTurns] = useState<Array<{ question: string; answer: string }>>([]);
+  const [reportDetail, setReportDetail] = useState<ReportDetail | null>(null);
+  const [reportFileName, setReportFileName] = useState("");
+  const [pendingReport, setPendingReport] = useState<PendingReportUpload | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmationChecked, setConfirmationChecked] = useState(false);
@@ -39,6 +58,9 @@ export default function AgentPage() {
     setConfirmationChecked(false);
     setClarificationInput("");
     setClarificationTurns([]);
+    setReportDetail(null);
+    setReportFileName("");
+    setPendingReport(null);
     startKeyRef.current = null;
   }, [selectedMemberId]);
 
@@ -48,8 +70,69 @@ export default function AgentPage() {
     setSubmittedInput("");
     setError(null);
     setClarificationTurns([]);
+    setReportDetail(null);
+    setReportFileName("");
     startKeyRef.current = null;
   }
+
+  useEffect(() => {
+    if (!pendingReport || execution?.task.id !== pendingReport.taskId) return;
+    const currentPendingReport = pendingReport;
+
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    async function waitForParsedReport() {
+      try {
+        // 报告解析在后端后台运行。这里短轮询状态，而不是让上传请求一直等待；
+        // 因此页面上的预问诊输入框仍可继续使用。
+        const detail = await api.getReportDetail(currentPendingReport.memberId, currentPendingReport.reportId);
+        if (cancelled) return;
+        if (detail.report.status === "processing" || detail.report.status === "uploaded") {
+          retryTimer = setTimeout(() => void waitForParsedReport(), 1200);
+          return;
+        }
+        if (detail.report.status !== "ready") {
+          setPendingReport(null);
+          setError("报告解析失败，请检查文件是否清晰、完整后重新上传。");
+          return;
+        }
+
+        const extractedText = reportTextForAgent(detail);
+        if (!extractedText) {
+          setPendingReport(null);
+          setError("文件已解析，但没有识别到可解读的文字或指标。请换一张更清晰的图片，或上传带文本层的 PDF。");
+          return;
+        }
+        const result = await api.clarifyBusinessTask(currentPendingReport.taskId, {
+          user_input: `已上传报告文件：${currentPendingReport.fileName}`,
+          input_payload: {
+            text: extractedText,
+            document_type: currentPendingReport.documentType,
+            source_document_id: currentPendingReport.reportId,
+            analysis_only: true,
+          },
+          idempotency_key: currentPendingReport.taskKey,
+          checkpoint_version: currentPendingReport.checkpointVersion,
+        });
+        if (cancelled || activeMemberIdRef.current !== currentPendingReport.memberId) return;
+        setExecution(result);
+        setReportDetail(detail);
+        setReportFileName(currentPendingReport.fileName);
+        setPendingReport(null);
+      } catch (requestError) {
+        if (cancelled) return;
+        setPendingReport(null);
+        setError(requestError instanceof Error ? requestError.message : "报告解析或续跑失败，请稍后重试");
+      }
+    }
+
+    void waitForParsedReport();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [execution?.task.id, pendingReport]);
 
   async function submitRun(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -73,6 +156,8 @@ export default function AgentPage() {
       setConfirmationChecked(false);
       setClarificationInput("");
       setClarificationTurns([]);
+      setReportDetail(null);
+      setReportFileName("");
       startKeyRef.current = null;
     } catch (requestError) {
       if (activeMemberIdRef.current !== requestMemberId) return;
@@ -132,10 +217,44 @@ export default function AgentPage() {
     }
   }
 
+  async function uploadReportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !execution || !selectedMemberId || submitting) return;
+    const requestMemberId = selectedMemberId;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const uploadRequest = await buildReportUploadRequest(file);
+      const uploaded = await api.uploadReport(requestMemberId, uploadRequest);
+      if (activeMemberIdRef.current !== requestMemberId) return;
+      setReportFileName(file.name);
+      // 上传接口现在只负责创建 processing 记录。解析完成后由上面的 effect
+      // 继续同一 task；提交按钮会立刻恢复，用户可开始另一条预问诊。
+      setPendingReport({
+        taskId: execution.task.id,
+        taskKey: execution.task.idempotency_key,
+        checkpointVersion: execution.checkpoint_version,
+        memberId: requestMemberId,
+        reportId: uploaded.report.id,
+        documentType: uploaded.report.document_type,
+        fileName: file.name,
+      });
+    } catch (requestError) {
+      if (activeMemberIdRef.current !== requestMemberId) return;
+      setError(requestError instanceof Error ? requestError.message : "报告上传或解析失败，请稍后重试");
+    } finally {
+      if (activeMemberIdRef.current === requestMemberId) setSubmitting(false);
+    }
+  }
+
   const canConfirm = execution !== null && execution.status === "needs_confirmation" &&
     execution.need_human_confirmation;
   const needsClarification = execution?.status === "needs_clarification" &&
     Boolean(execution.triage_state.missing_slots?.length);
+  const awaitingReportUpload = execution?.status === "needs_clarification" &&
+    execution.task.business_domain === "health_record" && !reportDetail && !pendingReport;
+  const reportIsProcessing = pendingReport !== null;
 
   return (
     <div className="grid gap-5">
@@ -215,6 +334,35 @@ export default function AgentPage() {
             </div>
           ))}
           <AgentRunResult execution={execution}>
+            {reportIsProcessing ? (
+              <div className="rounded-2xl border border-[#99d5ca] bg-[#f0fbf8] p-5">
+                <p className="text-xs font-black uppercase tracking-[0.14em] text-[#0f766e]">报告文件</p>
+                <h3 className="mt-1 font-black text-[#173c38]">报告正在后台解析</h3>
+                <p className="mt-2 text-sm leading-6 text-[#52706b]">
+                  {reportFileName || pendingReport?.fileName} 已上传。解析完成后会自动继续报告解读；你现在也可以继续补充下方的预问诊信息，不需要等待。
+                </p>
+              </div>
+            ) : null}
+            {awaitingReportUpload ? (
+              <div className="rounded-2xl border border-[#99d5ca] bg-[#f0fbf8] p-5">
+                <p className="text-xs font-black uppercase tracking-[0.14em] text-[#0f766e]">报告文件</p>
+                <h3 className="mt-1 font-black text-[#173c38]">请上传需要解读的报告</h3>
+                <p className="mt-3 text-sm leading-6 text-[#4d7169]">
+                  支持带文本层的 PDF，以及 JPG、PNG、WebP 图片。图片会使用本地 OCR 识别；文件按当前家庭成员隔离保存。
+                </p>
+                <label className="mt-4 flex cursor-pointer items-center justify-center rounded-xl border border-dashed border-[#75b9ab] bg-white px-4 py-6 text-sm font-bold text-[#0f766e] hover:bg-[#f7fcfa]">
+                  <input
+                    accept={REPORT_FILE_ACCEPT}
+                    aria-label="上传待解读报告"
+                    className="sr-only"
+                    disabled={submitting}
+                    onChange={uploadReportFile}
+                    type="file"
+                  />
+                  {submitting ? "正在上传并解析..." : "选择 PDF 或报告图片"}
+                </label>
+              </div>
+            ) : null}
             {needsClarification ? (
               <div className="rounded-2xl border border-[#99d5ca] bg-[#f0fbf8] p-5">
                 <p className="text-xs font-black uppercase tracking-[0.14em] text-[#0f766e]">预问诊追问</p>
@@ -264,6 +412,9 @@ export default function AgentPage() {
                 </button>
               </div>
             ) : null}
+            {reportDetail ? (
+              <ReportInterpretationPanel detail={reportDetail} fileName={reportFileName} />
+            ) : null}
           </AgentRunResult>
         </div>
       ) : null}
@@ -288,7 +439,97 @@ function initialInputPayload(
     };
   }
   if (businessDomain === "health_record") {
-    return { text: input, document_type: "medical_report" };
+    return { document_type: "medical_report", analysis_only: true };
   }
   return {};
+}
+
+function ReportInterpretationPanel({
+  detail,
+  fileName,
+}: {
+  detail: ReportDetail;
+  fileName: string;
+}) {
+  return (
+    <div className="rounded-2xl border border-[#b9d8d1] bg-[#f8fcfa] p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className="text-xs font-black uppercase tracking-[0.14em] text-[#0f766e]">结构化解读</p>
+          <h3 className="mt-1 font-black text-[#173c38]">{fileName || detail.report.title}</h3>
+        </div>
+        <span className="rounded-full bg-[#e2f3ef] px-3 py-1 text-xs font-bold text-[#0f766e]">
+          {detail.metrics.length} 项指标
+        </span>
+      </div>
+
+      <p className="mt-4 text-sm leading-7 text-[#31534f]">{detail.summary.text}</p>
+
+      {detail.metrics.length ? (
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {detail.metrics.slice(0, 12).map((metric) => (
+            <div className="rounded-xl bg-white p-3" key={metric.id}>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[#71847f]">{metric.name}</p>
+                <MetricStatusBadge status={metric.interpretation_status} />
+              </div>
+              <p className="mt-1 text-lg font-black text-[#173c38]">
+                {metric.value ?? "未识别"}{metric.unit ? ` ${metric.unit}` : ""}
+              </p>
+              {metric.reference_range ? (
+                <p className="mt-1 text-xs text-[#71847f]">
+                  报告参考范围：{metric.reference_range.display_text}
+                </p>
+              ) : null}
+              <p className="mt-2 text-xs leading-5 text-[#637a74]">{metric.explanation}</p>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="mt-4 rounded-xl bg-white p-4 text-sm leading-6 text-[#637a74]">
+          未识别到标准指标行，已保留报告原文分段供查看。
+        </div>
+      )}
+
+      {detail.sections.length ? (
+        <div className="mt-4 rounded-xl bg-white p-4">
+          <p className="text-sm font-bold text-[#31534f]">识别原文</p>
+          <div className="mt-2 grid gap-2">
+            {detail.sections.slice(0, 4).map((section) => (
+              <p className="whitespace-pre-wrap text-sm leading-6 text-[#4d625e]" key={section.id}>
+                {section.content}
+              </p>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="mt-4 flex flex-col gap-3 rounded-xl border border-[#f2d58a] bg-[#fffbeb] p-4 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-sm leading-6 text-[#785a2f]">
+          {detail.safety.notice} {detail.summary.disclaimer}
+        </p>
+        <Link
+          className="shrink-0 rounded-lg bg-[#173c38] px-4 py-2 text-center text-sm font-bold text-white"
+          href={`/reports/${encodeURIComponent(detail.report.id)}`}
+        >
+          查看完整报告
+        </Link>
+      </div>
+    </div>
+  );
+}
+
+function MetricStatusBadge({ status }: { status: ReportDetail["metrics"][number]["interpretation_status"] }) {
+  const labels = {
+    within_range: "范围内",
+    above_range: "偏高",
+    below_range: "偏低",
+    not_available: "待结合原报告",
+  } as const;
+  const className = status === "within_range"
+    ? "bg-[#e8f7ed] text-[#18794e]"
+    : status === "not_available"
+      ? "bg-[#eef2f1] text-[#637a74]"
+      : "bg-[#fff3cd] text-[#92400e]";
+  return <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${className}`}>{labels[status]}</span>;
 }

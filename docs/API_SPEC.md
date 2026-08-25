@@ -296,7 +296,7 @@ UX-09 没有新增 HTTP 路径、数据库字段或外部动作。前端真实�
 
 ## 报告上传与结构化解读 API
 
-- `POST /api/family-members/{member_id}/reports`：JSON 上传文本、PDF 或图像内容，立即返回 `ready` 报告与结构化指标数量；不接受由客户端声明的诊断或治疗结论。
+- `POST /api/family-members/{member_id}/reports`：JSON 上传文本、PDF 或图像内容，立即返回状态为 `processing` 的报告和 `metric_count=0`；后台任务完成解析后，`GET` 接口返回 `ready`、结构化指标和来源。解析失败时状态为 `failed`。不接受由客户端声明的诊断或治疗结论。
 - `GET /api/family-members/{member_id}/reports`：按当前用户和成员返回报告历史；`GET /.../{report_id}` 返回章节、Markdown 表格投影、指标、来源和固定安全提示。
 - 已移除报告专用确认与健康记录事件写入 API；处方和有外部副作用的动作仍沿用既有确认接口。
 
@@ -306,4 +306,8 @@ AI 健康助手使用 `POST /api/business-tasks`，补充预问诊信息使用 `
 
 `task.user_input` 固定表示首次主诉，澄清接口的 `user_input` 仅表示本轮补充内容，不得覆盖任务主诉；补充结果按 `input_payload` 的当前缺失槽位合并。预问诊确认请求中的 `payload.draft_content` 为非空 JSON 字符串，确认后只创建本地草稿，不提交医院外部动作。
 
+报告解读同样通过 `POST /api/business-tasks` 启动：仅识别到报告意图而没有文件时返回 `needs_clarification`。前端随后调用 `POST /api/family-members/{member_id}/reports` 上传 Base64 编码的 PDF/图片；上传接口立即返回，后台解析完成并进入 `ready` 后，前端再读取报告详情，并通过 `POST /api/business-tasks/{task_id}/clarify` 提交解析文本与 `source_document_id` 续跑。等待期间不占住预问诊接口；成功响应为 `completed` 且不包含 `confirmation`。
+
 执行响应现同时返回 `workflow_progress` 与扩展后的 `triage_state`。`workflow_progress` 固定包含意图识别、任务编排与 Agent 分配、真实 LLM 追问/回答、工具与 RAG 证据四个展示阶段；它是服务端运行状态的用户可读投影，不能由客户端写入。`triage_state` 可包含 `clarification_history` 和 `assessment`，后者只给出规则紧急度、科室候选与 `diagnosis_provided=false`，不构成诊断。确认续跑后仍返回已冻结的五槽位和来源引用。
+
+当输入同时命中报告和症状时，同一响应的 `route_mode` 为 `complex_cross_domain`，冻结计划包含 `TriageAgent` 与 `ReportAgent`；`workflow_progress` 明确展示 TaskPlanner 和 Supervisor，而不是 ReportAgent 直达。缺少报告或症状槽位时仍复用同一 clarify 接口和 checkpoint version，不新增并行任务 API。

@@ -181,3 +181,6 @@ UX-09 没有新增 ORM、Alembic migration、seed 或 Redis key。前后端联�
 ## 报告闭环复用表
 
 本轮不新增迁移：`medical_documents` 保存原始文本和可直接读取的统一解析结果，上传后状态即为 `ready`。报告解析不创建 `health_record_events`，也不引入报告确认状态；最终回答质量审计保存于既有 `task_checkpoints.frozen_artifacts.final_answer_quality`，PostgreSQL 是权威来源，Redis 不新增 key 或持久状态。
+## 5A-9 报告上传闭环说明
+
+本次不新增数据库表或字段。上传报告继续写入成员隔离的 `medical_documents`，解析正文和指标保存在既有 `extracted_content`；任务缺文件状态及续跑引用继续使用既有 PostgreSQL Task Checkpoint。报告只读解读不创建确认草稿记录。

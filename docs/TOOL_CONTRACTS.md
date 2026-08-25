@@ -160,6 +160,8 @@ Harness 在正式 `ToolCallTrace.tool_input` 中冻结工具执行后的实际�
 
 确定性 grader 只读取冻结 `RunTrace`、source pointer 和成员作用域，不在评测阶段重新调用 Tool Registry。`ScopedProviderSandbox` 只在真实图执行阶段注入 timeout/no-source 故障并记录 attempt trace；PostgreSQL Materializer 和 Scoped Retriever 负责 case-scoped 数据与 RAG 来源隔离，`search_safety_knowledge` 也必须复用该隔离 retriever，空知识结果直接 fail-closed。冻结药箱和处方会写入业务图实际使用的同一 PostgreSQL 隔离事务，结束后回滚，避免临时投影与业务读取源不一致。当前活动 fast-400 不设人工审核门；完整 300/1200 仅留档。历史 5A-9 校准后的工具集合、参数、最终回答和端到端成功率均为 100%，但这些指标仍不是临床或真实模型质量结论。
 
+报告解读路径仅在已上传文件后调用 `parse_medical_document` 和只读知识检索；ReportAgent 的允许工具中移除 `create_health_record_draft`。无文件时工具调用数必须为 0，并通过任务澄清接口等待上传。
+
 UX-04 不修改 Tool Contract。用户端历史咨询与确认区域不展示 `tool_name`、原始工具输入输出或 SourceRef 标识；这些证据仍由既有运行链路记录并供内部审计使用。
 
 UX-06 不新增 Tool Contract。报告详情接口只读取既有 `medical_documents`，浏览器只接收 `report-detail.v1` 允许的摘要、指标和来源 DTO；解析 provider、对象地址、原始 JSON 和内部来源标识不会成为用户端工具参数或展示内容。

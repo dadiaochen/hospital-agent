@@ -20,6 +20,8 @@ import type {
   ReportDetail,
   ReportListResponse,
   ReportSummary,
+  ReportUploadRequest,
+  ReportUploadResponse,
 } from "@/lib/api/types";
 
 const API_BASE_URL = (
@@ -262,6 +264,18 @@ export const api = {
       signal,
     );
     return assertMemberScoped(result.items, memberId, "报告记录");
+  },
+
+  async uploadReport(
+    memberId: string,
+    request: ReportUploadRequest,
+  ): Promise<ReportUploadResponse> {
+    const result = await postJson<ReportUploadResponse>(
+      apiPaths.reports(memberId),
+      request,
+    );
+    assertMemberScoped([result.report], memberId, "报告上传结果");
+    return result;
   },
 
   async getReportDetail(
